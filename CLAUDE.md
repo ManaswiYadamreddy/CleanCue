@@ -45,6 +45,7 @@ source /projectnb/cs599bg/manaswi/CleanCue/jobs/env.sh
 - Batch jobs: `qsub -l gpus=1 -l gpu_c=8.0 -v HQP_CODE=/projectnb/cs599bg/manaswi/CleanCue,VAR=... jobs/X.sh`. `HQP_CODE` must be exported, because under qsub `BASH_SOURCE` points at the spool directory.
 - Logs go to `work/logs/`.
 - GPU: needs bf16 (Ampere or newer). The user has used an **L40S (46 GB)** session. If fine-tuning hits out-of-memory, add `--grad_ckpt_vae`.
+- Fixed 2026-11-27: `finetune.load_lora_state_dict` compared GPU vs CPU tensors (crashed infer/resume on GPU); now compares on the model's device.
 - `verify_cache.sh` must run on the same GPU type as `build_cache.sh`.
 
 ## Run order and status
@@ -55,10 +56,10 @@ Steps marked *once* save their results in `work/` and are not rerun unless the r
 | env | `bash jobs/setup_env.sh` | once | DONE |
 | pre | `bash jobs/prefetch_models.sh` (GPU session) | once | DONE (rerun once after fixes 6–7 to confirm) |
 | 0 | `bash jobs/check_500.sh` → `work/checks/c1.json`. Exit 2 means C1 failed: STOP. | once | DONE 2026-11-26: C1 PASS, **HQ_INPUT_MODE=single**, mapping pm1, HQ−LQ clean PSNR +1.45 dB [1.24, 1.67]. C3 linear top1 0.361 / top5 0.744 vs baselines 0.010 (global mode), 0.073 (per-position mode), 0.126 (nearest HQ code) |
-| 1 | `bash jobs/infer_official.sh`, plus `PROMPT_VARIANT={shuffled,zero_code,zero_embed}` | once | pending |
-| 2 | `HQ_INPUT_MODE=<c1.json recommended_hq_input_mode> bash jobs/build_cache.sh` (resumable, about 20 GB; run `pquota -u cs599bg` first), then `bash jobs/verify_cache.sh` (must exit 0) | once | pending |
-| 3 | `PROMPT=lq bash jobs/smoke.sh` | once | pending |
-| 4 | finetune `PROMPT=lq/null/hq_true` (rows 2/3/4, 10k steps, qsub) → `infer.sh --codes P --split val` → `evaluate.sh score ... --out_dir work/eval/row{2,3,4}` → `gate.sh` | per run | pending |
+| 1 | `bash jobs/infer_official.sh`, plus `PROMPT_VARIANT={shuffled,zero_code,zero_embed}` | once | DONE (outputs in work/outputs/official/ffhq_val_{normal,shuffled,zero_code,zero_embed}); not scored yet |
+| 2 | `HQ_INPUT_MODE=<c1.json recommended_hq_input_mode> bash jobs/build_cache.sh` (resumable, about 20 GB; run `pquota -u cs599bg` first), then `bash jobs/verify_cache.sh` (must exit 0) | once | DONE 2026-11-26 (verify 100/100, exit 0) |
+| 3 | `PROMPT=lq bash jobs/smoke.sh` | once | DONE: all checks pass, peak 20 GB, 2.39 it/s (10k steps ≈ 67 min on L40S) |
+| 4 | finetune `PROMPT=lq/null/hq_true` (rows 2/3/4, 10k steps, qsub) → `infer.sh --codes P --split val` → `evaluate.sh score ... --out_dir work/eval/row{2,3,4}` → `gate.sh` | per run | DONE 2026-11-27: **NO-GO** (strict and lenient). Rows 2/3/4 nearly identical: LPIPS 0.2408/0.2407/0.2397, Deg 31.62/31.62/31.61, MUSIQ 74.28/74.24/74.22. Row 4 wins only LPIPS (−0.001, significant but tiny); MUSIQ significantly lower than row 2 (−0.05); LMD gap is 2 detector outliers (13195, 47720). Row 2 vs 3 max per-image LPIPS diff 0.003 → prompt barely affects output. Step 5 on hold pending diagnosis |
 | 5 | `train_predictor.sh` (about 32 GB RAM) → finetune `PROMPT=hq_pred --hq_pred_run work/predictor/tf_s0` (row 5) | per run | pending |
 
 Run directories are named `work/runs/{prompt}_l3d0_s{seed}`. Inference writes to `{run_dir}/outputs/step_N/{codes}/{dataset}/images`.
