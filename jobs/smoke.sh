@@ -1,6 +1,6 @@
 #!/bin/bash
 # USER APPROVAL REQUIRED: do not run this script until the user has approved it.
-# Step 3: 200-step fine-tune smoke test. Env: PROMPT (default lq), SEED (default 0).
+# Step 3: 200-step fine-tune smoke test. Env: PROMPT (default lq), SEED (default 0). LAMBDA_3D (default 0 = Proposal 1; >0 = Proposal 2 structure loss).
 # Run inside an already-allocated session:  bash jobs/smoke.sh [ARGS]   (ARGS are passed through)
 # Optional qsub headers below are inert under bash. No GPU type is named: add
 # '-l gpu_type=...' at submit time yourself. Under qsub export HQP_CODE first, because
@@ -17,4 +17,4 @@ source "$HQP_CODE/jobs/env.sh"
 exec > >(tee -a "$HQP_ROOT/logs/smoke_$(date +%Y%m%d_%H%M%S).log") 2>&1
 cd "$HQP_CODE"
 nvidia-smi
-python -m hqprompt.finetune --smoke --prompt "${PROMPT:-lq}" --seed "${SEED:-0}" --lambda_3d 0 "$@"
+python -m hqprompt.finetune --smoke --prompt "${PROMPT:-lq}" --seed "${SEED:-0}" --lambda_3d "${LAMBDA_3D:-0}" "$@"

@@ -59,10 +59,22 @@ Steps marked *once* save their results in `work/` and are not rerun unless the r
 | 1 | `bash jobs/infer_official.sh`, plus `PROMPT_VARIANT={shuffled,zero_code,zero_embed}` | once | DONE (outputs in work/outputs/official/ffhq_val_{normal,shuffled,zero_code,zero_embed}); not scored yet |
 | 2 | `HQ_INPUT_MODE=<c1.json recommended_hq_input_mode> bash jobs/build_cache.sh` (resumable, about 20 GB; run `pquota -u cs599bg` first), then `bash jobs/verify_cache.sh` (must exit 0) | once | DONE 2026-11-26 (verify 100/100, exit 0) |
 | 3 | `PROMPT=lq bash jobs/smoke.sh` | once | DONE: all checks pass, peak 20 GB, 2.39 it/s (10k steps ≈ 67 min on L40S) |
-| 4 | finetune `PROMPT=lq/null/hq_true` (rows 2/3/4, 10k steps, qsub) → `infer.sh --codes P --split val` → `evaluate.sh score ... --out_dir work/eval/row{2,3,4}` → `gate.sh` | per run | DONE 2026-11-27: **NO-GO** (strict and lenient). Rows 2/3/4 nearly identical: LPIPS 0.2408/0.2407/0.2397, Deg 31.62/31.62/31.61, MUSIQ 74.28/74.24/74.22. Row 4 wins only LPIPS (−0.001, significant but tiny); MUSIQ significantly lower than row 2 (−0.05); LMD gap is 2 detector outliers (13195, 47720). Row 2 vs 3 max per-image LPIPS diff 0.003 → prompt barely affects output. Step 5 on hold pending diagnosis |
+| 4 | finetune `PROMPT=lq/null/hq_true` (rows 2/3/4, 10k steps, qsub) → `infer.sh --codes P --split val` → `evaluate.sh score ... --out_dir work/eval/row{2,3,4}` → `gate.sh` | per run | DONE 2026-11-27: **NO-GO** (strict and lenient). Rows 2/3/4 nearly identical: LPIPS 0.2408/0.2407/0.2397, Deg 31.62/31.62/31.61, MUSIQ 74.28/74.24/74.22. Row 4 wins only LPIPS (−0.001, significant but tiny); MUSIQ significantly lower than row 2 (−0.05); LMD gap is 2 detector outliers (13195, 47720). Row 2 vs 3 max per-image LPIPS diff 0.003 → prompt barely affects output. Step 5 on hold. Diagnosis 2026-11-29 (`evaluate.sh diff`, work/eval/diag, mean LPIPS between outputs): official normal vs shuffled codes 0.002, vs zero_code 0.008, vs zero_embed 0.022; row2 vs row3 0.003, row2 vs row4 0.004 (LPIPS to GT ≈ 0.24). → OSDFace largely ignores which codes are in the prompt; Proposal 1 as designed is a negative result. Lead with Proposal 2 |
 | 5 | `train_predictor.sh` (about 32 GB RAM) → finetune `PROMPT=hq_pred --hq_pred_run work/predictor/tf_s0` (row 5) | per run | pending |
 
-Run directories are named `work/runs/{prompt}_l3d0_s{seed}`. Inference writes to `{run_dir}/outputs/step_N/{codes}/{dataset}/images`.
+## Proposal 2: D3DFR structure loss (rows 6/7). Code written, NOT run. Row 6 is now the main comparison (vs row 2)
+Design: `docs/code_plan.md` section 9. Loss = (1−cos) on D3DFR id (80) + exp (64) coefficients, using a fixed FFHQ-512 → 224 crop shared by the output and GT. Only `epoch_20.pth` is needed; **no BFM, no license form**. Not on SCC yet: goes to `work/model_cache/d3dfr/`.
+
+| # | Command (approval needed for each) | Status |
+|---|---|---|
+| p2-0 | `bash jobs/prefetch_d3dfr.sh` (no GPU; downloads + sha256 + strict load) | pending |
+| p2-1 | `bash jobs/check_d3dfr.sh` (GPU) → `work/checks/d3dfr_check.json`, `d3dfr_crops.png`. Exit 1 = failure: STOP | pending |
+| p2-2 | `bash jobs/structure_ratio.sh` and `RATIO_CKPT=work/runs/lq_l3d0_s0/ckpt/step_010000 bash jobs/structure_ratio.sh` → `work/checks/structure_ratio/*.json`. Pick 2-3 L with share 10-50% | pending |
+| p2-3 | `PROMPT=lq LAMBDA_3D=L bash jobs/smoke.sh` (run `smoke_lq_l3dL_s0`) | pending |
+| p2-4 | row 6: `qsub ... -v HQP_CODE=...,PROMPT=lq,LAMBDA_3D=L jobs/finetune.sh` → `infer.sh --run_dir work/runs/lq_l3dL_s0 --codes lq --split val` → `evaluate.sh score --restored_dir work/runs/lq_l3dL_s0/outputs/step_10000/lq/val/images --split val --metrics lpips dists deg lmd musiq --out_dir work/eval/row6_l3dL` → `evaluate.sh compare --a work/eval/row6_l3dL --b work/eval/row2 --out work/eval/row6_l3dL_vs_row2.json` | pending |
+| p2-5 | row 7 (secondary, needs step 5): `PROMPT=hq_pred LAMBDA_3D=L` + `--hq_pred_run work/predictor/tf_s0` | pending |
+
+Run directories are named `work/runs/{prompt}_l3d{L:g}_s{seed}` (Proposal 1: `l3d0`). Inference writes to `{run_dir}/outputs/step_N/{codes}/{dataset}/images`.
 
 ## Verified on SCC (2026-11-26)
 - `associate_2.ckpt`: the hq and lq branches both strict-load with their decoders, and each codebook is (1024, 512).
@@ -73,8 +85,9 @@ Run directories are named `work/runs/{prompt}_l3d0_s{seed}`. Inference writes to
 - C1 side observations: on LQ inputs the HQ branch also reconstructs better than the LQ branch (23.1 vs 21.9 dB, `lq_beats_hq=false`). Both branches reconstruct best with single normalization, but the official LQ prompt path keeps its double normalization, because embedding_change and the LoRA were trained with it.
 - Whether the pyiqa FID function signatures match what `metrics/fid.py` calls. This is first exercised in Step 7.
 - Memory use at batch size 2 on an L40S.
+- Proposal 2: the D3DFR weights have not been run on SCC. Unverified: the fixed FFHQ crop vs a per-image crop (`check_d3dfr.sh` reports it, with no threshold), the jaw-warp sensitivity on FFHQ val, and the extra cost (estimated <1 GB and ~3-5% time). The 1−cos on `exp` may be noisy for neutral faces. The weights come from the HF copy redistributed by SadTalker, which is byte-identical to what we checked (sha256 in the script); the official copy is a Google Drive folder.
 
 ## Local testing (Mac)
 - Env: `/private/tmp/claude-501/-Users-manaswiyadamreddy-Documents-CleanCue/<session>/scratchpad/localenv`. This lives in the scratchpad, so it may be gone; rebuild it from `requirements.txt` if needed.
 - Run: `PYTHONDONTWRITEBYTECODE=1 python -m pytest -q -p no:cacheprovider tests/`
-- Last full run: 107 passed, 3 skipped (the pyiqa and facexlib tests), about 8 min.
+- Last full run (2026-11-29, with Proposal 2): 124 passed, 3 skipped (the pyiqa and facexlib tests), about 14 min.

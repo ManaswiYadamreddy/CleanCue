@@ -68,7 +68,7 @@ CleanCue/
   requirements.txt       (D)
 ```
 
-`structure_loss.py` is out of scope. `finetune.py` keeps a hook for it (section 5).
+`structure_loss.py` (Proposal 2) was added later; see section 9. `finetune.py` calls it through the section-5 hook.
 
 ### `paths.py`: frozen interface
 
@@ -85,6 +85,7 @@ class Paths:
     celeba_lq: str       # env HQP_CELEBA_LQ   default f"{SCC_BASE}/data/test/CelebA/Self_CelebA_Validation_v2/self_celeba_512_v2" # SELF-GENERATED, not the official DAEFR set; same filenames
     lfw_lq: str          # env HQP_LFW_LQ      default f"{SCC_BASE}/data/test/LFW/cropped_faces"   # 1711 *.png, no GT
     model_cache: str     # env HQP_MODEL_CACHE default f"{out_root}/model_cache"
+    d3dfr_dir: str       # env HQP_D3DFR_DIR   default f"{model_cache}/d3dfr"   (Proposal 2; section 9)
     # derived properties (not settable):
     associate_ckpt -> f"{pretrained}/associate_2.ckpt"
     lora           -> f"{pretrained}/pytorch_lora_weights.safetensors"
@@ -99,13 +100,15 @@ class Paths:
     eval_dir       -> f"{out_root}/eval"
     logs_dir       -> f"{out_root}/logs"
     facexlib_dir   -> f"{model_cache}/facexlib"
+    d3dfr_ckpt     -> f"{d3dfr_dir}/epoch_20.pth"
+    d3dfr_lm3d     -> f"{d3dfr_dir}/similarity_Lm3D_all.mat"
 
 def get_paths(**overrides) -> Paths            # precedence: overrides (non-None) > env var > default
 def add_path_args(parser) -> None              # adds --out_root --pretrained --ffhq_hq --ffhq_lq --celeba_hq --celeba_lq --lfw_lq --model_cache (all default None)
 def paths_from_args(args) -> Paths
 def assert_writable(path: str, paths: Paths) -> str   # realpath must be under realpath(paths.out_root); returns realpath; raises PermissionError
 def safe_torch_load(path: str, paths: Paths, map_location="cpu"):
-    # realpath must equal associate_ckpt or embedding_change, else PermissionError.
+    # realpath must equal associate_ckpt, embedding_change or d3dfr_ckpt (Proposal 2), else PermissionError.
     # Try weights_only=True; on failure, log WARNING and retry weights_only=False (allowlisted files only).
 def file_fingerprint(path) -> {"path": str, "size": int, "mtime": float}
 def weights_manifest(paths) -> dict[str, dict]   # fingerprints of associate, lora, embedding_change, sd21/unet/*.safetensors, sd21/vae/*.safetensors, sd21/scheduler/scheduler_config.json
@@ -742,9 +745,9 @@ python -m hqprompt.finetune --prompt {lq,null,hq_true,hq_pred} --seed 0 --lambda
   [--smoke] [--resume CKPT_DIR] [--dry_run] + path args
 ```
 
-`--lambda_3d`: if it is not 0, `raise NotImplementedError("structure loss (Proposal 2) not implemented")` before any model loads.
+`--lambda_3d`: 0 (default) is Proposal 1. A value > 0 enables the Proposal 2 structure loss (section 9). The other Proposal 2 flags are `--struct_ratio_every`, `--measure_grad_ratio N`, `--ratio_ckpt` and `--ratio_lambdas`. (Originally any value other than 0 raised NotImplementedError.)
 
-**Hook:** `compute_losses(out_pm1, x0, batch, loss_modules, weights, structure_fn: Callable | None = None) -> dict[str, Tensor]`. It adds `lambda_3d * structure_fn(out01, hq01, batch)` when `structure_fn` is given. `finetune` always passes None for now.
+**Hook:** `compute_losses(out_pm1, x0, batch, loss_modules, weights, structure_fn: Callable | None = None) -> dict[str, Tensor]`. It adds `lambda_3d * structure_fn(out01, hq01, batch)` when `structure_fn` is given. `finetune` passes `structure_loss.StructureLoss` when `lambda_3d > 0`, and None otherwise.
 
 **Model setup:**
 1. `models, report = osdface.load_osdface(paths, device, merge_lora=True)`. The base UNet, VAE and alphas are fp32 and frozen. Assert 278 pairs and 64 conv layers.
@@ -776,7 +779,7 @@ L_mse    = mse(out, hq_pm1)                                                # pix
 o01, h01 = ((out.clamp(-1,1)+1)/2), ((hq_pm1+1)/2)
 L_dists  = ea_dists(o01, h01); L_id = arcface(o01, h01)                    # both fp32, autocast disabled
 L_anchor = mse(x0, lat_teacher)                                            # scaled latent space
-L = w_mse*L_mse + w_dists*L_dists + w_id*L_id + w_anchor*L_anchor (+ lambda_3d*structure; hook only)
+L = w_mse*L_mse + w_dists*L_dists + w_id*L_id + w_anchor*L_anchor (+ lambda_3d*structure; section 9)
 L.backward(); clip_grad_norm_(trainable, 1.0); opt.step(); sched.step(); opt.zero_grad(set_to_none=True)
 ```
 
@@ -825,7 +828,7 @@ python -m hqprompt.infer --run_dir R [--step 10000] --codes {lq,hq_true,hq_pred,
 - With diffusers and peft present (`importorskip`): `finetune --dry_run --smoke` for each of the 4 modes on `tiny_models` with stub losses and a synthetic cache whose `lat_teacher` comes from `osdface.one_step(tiny merged unet, official prompt)`.
   - All smoke checks pass, using `--max_steps 20` in dry-run smoke mode (`lora_A` checked at step 10).
   - Then checkpoint save, `--resume` and `infer.py --split val`.
-- `--lambda_3d 0.1` raises.
+- `--lambda_3d 0.1` with no D3DFR checkpoint raises FileNotFoundError before any model loads. In dry runs, `--lambda_3d > 0` works and uses a tiny regressor (section 9).
 - A non-empty run dir without `--resume` refuses to start.
 - `infer --codes lq` on an `hq_true` run raises.
 
@@ -946,3 +949,53 @@ Interfaces in sections 1, 2 and 4 are frozen. Coders must not change signatures.
 - `/Users/manaswiyadamreddy/Documents/CRAFT/losses/dists.py`, `/Users/manaswiyadamreddy/Documents/CRAFT/losses/arcface.py`
 - `git -C /Users/manaswiyadamreddy/Documents/CRAFT show origin/eval:Evaluation/{evaluate.py,metrics/iqa.py,metrics/identity.py,metrics/landmark.py,metrics/fid.py}`
 - `/Users/manaswiyadamreddy/Documents/CRAFT/setup2.sh`, `/Users/manaswiyadamreddy/Documents/CRAFT/requirements.txt` (`jobs/setup_env.sh` port)
+
+---
+
+## 9. Proposal 2: `structure_loss.py` (rows 6 and 7)
+
+**Loss** (plan step 6): `structure = mean_b[(1 - cos(id_out, id_gt)) + (1 - cos(exp_out, exp_gt))]`.
+- `id` is coefficients 0:80 (BFM identity/shape) and `exp` is coefficients 80:144 of D3DFR's 257 outputs.
+- The plan asks for one fixed distance (1 - cosine). We use it and do not tune it.
+- Texture, pose, lighting and translation coefficients are ignored.
+- The full loss is `L = (Proposal 1 loss) + lambda_3d * structure`.
+- LAFR (arXiv 2505.23462) already uses a D3DFR structure loss in one-step restoration. Cite it and do not claim the loss is new.
+
+**Model:** Deep3DFaceRecon_pytorch `ReconNetWrapper` without the BFM.
+- Architecture: torchvision ResNet-50 with `fc` removed (avgpool features, 2048), followed by 7 1x1-conv heads (80/64/80/3/27/2/1).
+- The parameter names equal the checkpoint's `net_recon` keys (332 tensors), and the load is strict.
+- Input is RGB in [0,1] at 224x224, with no mean/std normalization.
+- The model is frozen and kept in eval mode, even when `train()` is called (BatchNorm uses running stats). It runs in fp32 with autocast off, as `ArcFaceID` does.
+- The GT branch runs under `no_grad`. Gradients reach only the restored image, and from it the LoRA and prompt parameters.
+- Only `epoch_20.pth` is needed. **The Basel Face Model is not needed**, because nothing is rendered.
+
+**Crop (deviation from the plan, on purpose):**
+- The plan says to "align both images with the GT 5-point transform". All train and val images are FFHQ-aligned 512 crops, so each GT has already been warped onto the same FFHQ 5-point template.
+- We therefore compute D3DFR's own `align_img` once, from the FFHQ-512 template (facexlib/GFPGAN `face_template`, POS fit to the BFM 5-point template, rescale 102, target 224). The same crop is applied to both images.
+- The crop is: bicubic resize with antialias 512 -> 258, then x in [17, 241), y in [36, 260), with 2 zero rows at the bottom, as PIL does.
+- This keeps the plan's key property: one shared transform, so drift in the output stays visible. It also needs no per-image detector, no landmark cache and no GT coefficient cache. GT coefficients are recomputed each step with one ResNet-50 forward.
+- `apply_crop` matches PIL's resize+crop within 0.0011 mean / 0.004 max abs (test).
+- The 5-point 3D template is hard-coded from `BFM/similarity_Lm3D_all.mat`. `--check` compares it with the file.
+- `python -m hqprompt.structure_loss --check` (`jobs/check_d3dfr.sh`) reports how close the fixed crop is to a per-image FAN-landmark D3DFR crop on real val GT. It reports the cosine of id/exp coefficients, with no threshold.
+
+**finetune integration:**
+- `--lambda_3d L > 0`: `build_setup` builds `StructureLoss`, puts it in `Setup.structure_fn`, includes it in the requires_grad check and in the smoke frozen-weight hashes, and passes it to `compute_losses`.
+- `train_log.jsonl` gains `structure`, `structure_id`, `structure_exp`. Every `--struct_ratio_every` steps (default 100) it also logs `grad_norm_structure` and `grad_share_structure` = ||L·∇structure|| / ||∇rest||, measured before clipping with one extra `autograd.grad` pass.
+- `config.json` gains `structure` (crop and distance) and `weights.d3dfr`. Smoke runs are named `smoke_{prompt}_l3d{L:g}_s{seed}`. Training runs keep `{prompt}_l3d{L:g}_s{seed}`.
+- `--lambda_3d 0`: no structure module is built and no new log or config keys appear. The new args default to None, so `--resume` of existing Proposal 1 runs still matches their config. The loop runs the same ops as before.
+- `--measure_grad_ratio N [--ratio_ckpt CKPT] [--ratio_lambdas ...]`: on the first N training batches of this seed's order, it reports r = ||∇structure|| / ||∇rest|| over all trainable params, then exits. Nothing is trained and no run dir is created.
+  - Output: `checks/structure_ratio/{prompt}_s{seed}_{init|<run>_step<k>}.json`, with the median r, `share_by_lambda`, and the λ range for a 10-50% share.
+  - Measuring at init only sees `lora_B` and the prompt params, because LoRA B is 0. Measuring at `--ratio_ckpt work/runs/lq_l3d0_s0/ckpt/step_010000` (row 2) gives a trained-weights estimate.
+
+**Files and paths:** `Paths.d3dfr_dir` (env `HQP_D3DFR_DIR`, default `{model_cache}/d3dfr`).
+- `jobs/prefetch_d3dfr.sh` downloads `epoch_20.pth` (289 MB, sha256 `6d17a6b2...9149b`; HF copy redistributed by SadTalker) and `similarity_Lm3D_all.mat` (sha256 `53b83ce6...ba65a`). It verifies both hashes and strict-loads the regressor.
+- If the file is missing, finetune raises a FileNotFoundError that names the path and the prefetch script, before any model loads.
+
+**Cost:** one ResNet-50 forward+backward at 224 and one forward at batch 2 in fp32. Expected about 10-20 ms and under 1 GB extra on an L40S, or about 3-5% over 2.39 it/s [estimate]. `check_d3dfr.sh` measures it.
+
+**Tests** (`tests/test_structure_loss.py`, `tests/test_finetune.py`): crop vs PIL, loss(GT,GT)=0, gradients reach the output but not the GT or D3DFR params, weights and BN stats are frozen after optimizer steps, autocast keeps fp32, a jaw warp raises the loss, missing-checkpoint messages, a strict load with a missing head fails, a lambda_3d=0 run never builds the module, a dry-run smoke at lambda 0.5 passes with the new log keys, grad-ckpt + lambda, hq_pred + lambda, and grad-ratio measurement at init and from a checkpoint.
+
+**Unverified [U]:**
+- Real-weight behaviour on FFHQ val: `check_d3dfr.sh`. On one local real face the loss was 0 for GT vs GT, 0.47 for a different identity, and 0.0003/0.0015/0.0066 for jaw widening of 4/8/16%. Predicted xy was about 0.02, so the crop is centred.
+- The 1 - cosine on `exp` is noisy for near-neutral faces with a small ||exp||. This is the plan's fixed choice, so report it rather than change it.
+
