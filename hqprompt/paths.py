@@ -32,6 +32,8 @@ _SPEC = {
     "celeba_lq":   ("HQP_CELEBA_LQ",   "{SCC_BASE}/data/test/CelebA/Self_CelebA_Validation_v2/self_celeba_512_v2"),
     "lfw_lq":      ("HQP_LFW_LQ",      "{SCC_BASE}/data/test/LFW/cropped_faces"),
     "model_cache": ("HQP_MODEL_CACHE", "{out_root}/model_cache"),
+    # Proposal 2 only: Deep3DFaceRecon_pytorch files (not in craft/ivc_checkpoints; see jobs/prefetch_d3dfr.sh)
+    "d3dfr_dir":   ("HQP_D3DFR_DIR",   "{model_cache}/d3dfr"),
 }
 
 
@@ -45,6 +47,7 @@ class Paths:
     celeba_lq: str
     lfw_lq: str
     model_cache: str
+    d3dfr_dir: str
 
     # ---- weights (read-only) ----
     @property
@@ -100,20 +103,33 @@ class Paths:
     def facexlib_dir(self) -> str:
         return f"{self.model_cache}/facexlib"
 
+    # ---- Proposal 2 (read-only once fetched) ----
+    @property
+    def d3dfr_ckpt(self) -> str:
+        """Deep3DFaceRecon_pytorch checkpoints/face_recon/epoch_20.pth (dict with 'net_recon')."""
+        return f"{self.d3dfr_dir}/epoch_20.pth"
+
+    @property
+    def d3dfr_lm3d(self) -> str:
+        """Deep3DFaceRecon_pytorch BFM/similarity_Lm3D_all.mat (68x3 landmark template; only used by --check)."""
+        return f"{self.d3dfr_dir}/similarity_Lm3D_all.mat"
+
 
 def get_paths(**overrides) -> Paths:
     unknown = set(overrides) - set(_SPEC)
     if unknown:
         raise TypeError(f"unknown path overrides: {sorted(unknown)}")
     vals: dict[str, str] = {}
-    # out_root first, because model_cache's default depends on it
+    # out_root first, because model_cache's default depends on it (and d3dfr_dir's on model_cache,
+    # which _SPEC lists earlier)
     for name in ["out_root"] + [n for n in _SPEC if n != "out_root"]:
         env, default = _SPEC[name]
         v = overrides.get(name)
         if v is None:
             v = os.environ.get(env)
         if v is None:
-            v = default.format(SCC_BASE=SCC_BASE, out_root=vals.get("out_root", ""))
+            v = default.format(SCC_BASE=SCC_BASE, out_root=vals.get("out_root", ""),
+                               model_cache=vals.get("model_cache", ""))
         vals[name] = os.path.abspath(os.path.expanduser(v))
     return Paths(**vals)
 
@@ -175,9 +191,11 @@ class _StubPickleModule:
 
 
 def safe_torch_load(path: str, paths: Paths, map_location="cpu"):
-    """torch.load restricted to the two allowlisted pretrained files (plan rule 7)."""
+    """torch.load restricted to the allowlisted pretrained files (plan rule 7): the two OSDFace files,
+    plus the D3DFR regressor for Proposal 2."""
     rp = os.path.realpath(path)
-    allowed = {os.path.realpath(paths.associate_ckpt), os.path.realpath(paths.embedding_change)}
+    allowed = {os.path.realpath(paths.associate_ckpt), os.path.realpath(paths.embedding_change),
+               os.path.realpath(paths.d3dfr_ckpt)}
     if rp not in allowed:
         raise PermissionError(f"torch.load of {path!r} not allowlisted; allowed: {sorted(allowed)}")
     try:

@@ -2,6 +2,9 @@
 merged official OSDFace UNet, one step at t=399, with gradients through the frozen VAE decoder. No GAN.
 
 Everything the model sees as a prompt is built by `prompt.PromptEncoder`; this file only wires it up.
+Proposal 2 (rows 6/7): `--lambda_3d L > 0` adds L * structure_loss.StructureLoss (frozen D3DFR). With
+`--lambda_3d 0` (and no --measure_grad_ratio) no structure module is built and every code path is the
+Proposal 1 one. `--measure_grad_ratio N` measures ||grad structure|| / ||grad rest|| to choose L, then exits.
 """
 from __future__ import annotations
 
@@ -23,10 +26,11 @@ import torch.nn as nn
 from safetensors.torch import load_file, save_file
 from torch.utils.data import DataLoader
 
-from hqprompt import data, losses, osdface, prompt as prompt_lib, vre
+from hqprompt import data, losses, osdface, prompt as prompt_lib, structure_loss, vre
 from hqprompt.common import (atomic_write_json, code_fingerprint, env_info, get_device, seed_everything,
                              set_numerics)
-from hqprompt.paths import Paths, add_path_args, assert_writable, paths_from_args, weights_manifest
+from hqprompt.paths import (Paths, add_path_args, assert_writable, file_fingerprint, paths_from_args,
+                            weights_manifest)
 
 log = logging.getLogger(__name__)
 
@@ -135,7 +139,7 @@ def load_trainable(ckpt_dir: str, unet, prompt_enc) -> int:
 # --------------------------------------------------------------------------- losses
 def compute_losses(out_pm1, x0, batch, loss_modules, weights, structure_fn: Callable | None = None) -> dict:
     """out_pm1: decoded image (unclamped, [-1,1] scale), x0: scaled latent. `structure_fn(out01, hq01, batch)`
-    is the hook for Proposal 2 (weight weights["lambda_3d"]); finetune passes None for now."""
+    is the Proposal 2 term (weight weights["lambda_3d"]); finetune passes None when lambda_3d == 0."""
     hq_pm1 = batch["hq_pm1"]
     o01, h01 = (out_pm1.clamp(-1, 1) + 1) / 2, (hq_pm1 + 1) / 2
     parts = {"mse": nn.functional.mse_loss(out_pm1, hq_pm1),
@@ -164,6 +168,7 @@ class Setup:
     groups: dict[str, list[tuple[str, torch.Tensor]]]
     n_lora_modules: int
     merge_report: dict
+    structure_fn: structure_loss.StructureLoss | None = None    # None <=> Proposal 1 path
 
     @property
     def trainable(self) -> list[torch.Tensor]:
@@ -198,10 +203,13 @@ def per_tensor_grad_norms(s: Setup) -> dict[str, float]:
             for g in ("lora", "proj", "pos") for n, p in s.groups[g]}
 
 
-def hash_frozen(models: osdface.OSDFaceModels, prompt_enc) -> dict[str, str]:
-    """sha256 of every non-trainable tensor (UNet base weights, VAE, codebook, ...)."""
+def hash_frozen(models: osdface.OSDFaceModels, prompt_enc, structure_fn=None) -> dict[str, str]:
+    """sha256 of every non-trainable tensor (UNet base weights, VAE, codebook, D3DFR if used, ...)."""
     out = {}
-    for prefix, mod in (("unet", models.unet), ("vae", models.vae), ("prompt", prompt_enc)):
+    mods = [("unet", models.unet), ("vae", models.vae), ("prompt", prompt_enc)]
+    if structure_fn is not None:
+        mods.append(("structure", structure_fn))
+    for prefix, mod in mods:
         for n, t in list(mod.named_parameters()) + list(mod.named_buffers()):
             if not t.requires_grad:
                 out[f"{prefix}.{n}"] = hashlib.sha256(t.detach().cpu().contiguous().numpy().tobytes()).hexdigest()
@@ -223,6 +231,8 @@ def build_setup(args, paths: Paths, device) -> Setup:
     n_mod = add_lora(models.unet, args.lora_rank, args.lora_alpha, args.dry_run)
     pe = build_prompt_encoder(args.prompt, paths, args.dry_run, device)
     loss_modules = losses.build_losses(paths, device, args.dry_run)
+    structure_fn = (structure_loss.build_structure_loss(paths, device, args.dry_run)
+                    if args.lambda_3d > 0 or args.measure_grad_ratio else None)
 
     if args.grad_ckpt_unet:
         assert_no_dropout(models.unet)
@@ -244,7 +254,8 @@ def build_setup(args, paths: Paths, device) -> Setup:
     assert all(p.dtype == torch.float32 for p in trainable), "trainable params must be fp32 (trap 5)"
 
     opt = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.999), weight_decay=args.weight_decay)
-    all_req = {id(p) for mod in (models.unet, models.vae, pe, *loss_modules.values())
+    all_req = {id(p) for mod in (models.unet, models.vae, pe, *loss_modules.values(),
+                                 *([structure_fn] if structure_fn is not None else []))
                for p in mod.parameters() if p.requires_grad}
     assert {id(p) for p in trainable} == all_req == {id(p) for g in opt.param_groups for p in g["params"]}, \
         "optimizer params differ from the set of requires_grad params"
@@ -257,7 +268,8 @@ def build_setup(args, paths: Paths, device) -> Setup:
         require_bf16(device)
     weights = {"w_mse": args.w_mse, "w_dists": args.w_dists, "w_id": args.w_id, "w_anchor": args.w_anchor,
                "lambda_3d": args.lambda_3d}
-    return Setup(models, pe, loss_modules, weights, amp_dtype, device, opt, sched, groups, n_mod, report)
+    return Setup(models, pe, loss_modules, weights, amp_dtype, device, opt, sched, groups, n_mod, report,
+                 structure_fn)
 
 
 # --------------------------------------------------------------------------- dry-run data
@@ -346,7 +358,52 @@ def smoke_iteration0(s: Setup, paths: Paths, args) -> dict:
 
 @torch.no_grad()
 def probe_loss(s: Setup, batch: dict) -> float:
-    return float(forward_losses(s, batch)["total"])
+    return float(forward_losses(s, batch, s.structure_fn)["total"])
+
+
+# --------------------------------------------------------------------------- Proposal 2: gradient share
+def _norm(gs) -> float:
+    gs = [g.detach().float().norm() ** 2 for g in gs if g is not None]
+    return float(torch.stack(gs).sum().sqrt()) if gs else 0.0
+
+
+def structure_grad_ratio(s: Setup, batch: dict) -> dict:
+    """Unweighted ratio r = ||d structure/d theta|| / ||d rest/d theta|| over all trainable params (pre-clip),
+    where rest = the Proposal 1 loss. The structure share at weight L is L * r. Leaves .grad untouched."""
+    parts = forward_losses(s, batch, s.structure_fn)
+    rest = parts["total"] - s.weights["lambda_3d"] * parts["structure"]
+    g_s = torch.autograd.grad(parts["structure"], s.trainable, retain_graph=True, allow_unused=True)
+    g_r = torch.autograd.grad(rest, s.trainable, allow_unused=True)
+    n_s, n_r = _norm(g_s), _norm(g_r)
+    return {"structure": float(parts["structure"]), "rest": float(rest), **s.structure_fn.last,
+            "grad_norm_structure": n_s, "grad_norm_rest": n_r, "ratio": n_s / n_r if n_r > 0 else float("inf")}
+
+
+def run_measure_grad_ratio(args, s: Setup, ds, paths: Paths) -> dict:
+    """First N training batches (same order as a real run with this seed). Writes
+    {checks_dir}/structure_ratio/{prompt}_s{seed}_{tag}.json and returns it."""
+    tag = "init"
+    if args.ratio_ckpt:
+        step = load_trainable(args.ratio_ckpt, s.models.unet, s.prompt_enc)
+        tag = f"{os.path.basename(os.path.dirname(os.path.dirname(os.path.realpath(args.ratio_ckpt))))}_step{step}"
+    order = data.step_order(len(ds), args.measure_grad_ratio, args.batch_size, args.seed)
+    rows = []
+    for k, r in enumerate(order):
+        batch = to_device(torch.utils.data.default_collate([ds[int(i)] for i in r]), s.device)
+        rows.append({"batch": k, **structure_grad_ratio(s, batch)})
+        log.info("grad ratio %s", rows[-1])
+    ratios = np.array([r["ratio"] for r in rows])
+    med = float(np.median(ratios))
+    res = {"prompt": args.prompt, "seed": args.seed, "ratio_ckpt": args.ratio_ckpt, "tag": tag, "n_batches": len(rows),
+           "ratio_median": med, "ratio_p10": float(np.percentile(ratios, 10)), "ratio_p90": float(np.percentile(ratios, 90)),
+           "structure_median": float(np.median([r["structure"] for r in rows])),
+           "share_by_lambda": {f"{L:g}": L * med for L in args.ratio_lambdas},
+           "suggested_lambda_range_10_50pct": [0.1 / med, 0.5 / med] if med > 0 else None,
+           "rows": rows,
+           "note": "share = lambda * ||grad structure|| / ||grad rest|| (pre-clip, all trainable params). "
+                   "plan.md: start where the share is ~10-50%."}
+    atomic_write_json(f"{paths.checks_dir}/structure_ratio/{args.prompt}_s{args.seed}_{tag}.json", res, paths)
+    return res
 
 
 def check_grads(grads0: dict, grads10: dict) -> dict:
@@ -363,7 +420,16 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--prompt", required=True, choices=["lq", "null", "hq_true", "hq_pred"])
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--lambda_3d", type=float, default=0.0)
+    ap.add_argument("--lambda_3d", type=float, default=0.0, help="Proposal 2 structure-loss weight (0 = Proposal 1)")
+    ap.add_argument("--struct_ratio_every", type=int, default=None,
+                    help="lambda_3d > 0: log the structure gradient share every K steps (default 100; multiple of --log_every)")
+    ap.add_argument("--measure_grad_ratio", type=int, default=None, metavar="N",
+                    help="measure the structure/rest gradient-norm ratio on N training batches, write a JSON to "
+                         "checks/structure_ratio/ and exit (no run dir, no training)")
+    ap.add_argument("--ratio_ckpt", default=None, help="with --measure_grad_ratio: load trainable weights from this "
+                                                         "checkpoint dir (same --prompt) instead of the init")
+    ap.add_argument("--ratio_lambdas", type=float, nargs="+", default=None,
+                    help="with --measure_grad_ratio: lambdas to report the share for (default 0.01 0.03 0.1 0.3 1 3)")
     ap.add_argument("--hq_pred_run", default=None, help="predictor run dir (required for hq_pred)")
     ap.add_argument("--run_name", default=None)
     ap.add_argument("--max_steps", type=int, default=None, help="default 10000 (200 with --smoke)")
@@ -389,8 +455,22 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--dry_run", action="store_true")
     add_path_args(ap)
     args = ap.parse_args(argv)
-    if args.lambda_3d != 0:
-        raise NotImplementedError("structure loss (Proposal 2) not implemented")
+    if args.lambda_3d < 0:
+        ap.error("--lambda_3d must be >= 0")
+    if args.lambda_3d == 0 and args.struct_ratio_every is not None:
+        ap.error("--struct_ratio_every only applies with --lambda_3d > 0")
+    if args.lambda_3d > 0:
+        args.struct_ratio_every = args.struct_ratio_every or 100
+        if args.struct_ratio_every % args.log_every:
+            ap.error("--struct_ratio_every must be a multiple of --log_every")
+    if args.measure_grad_ratio is not None:
+        if args.measure_grad_ratio < 1:
+            ap.error("--measure_grad_ratio needs N >= 1")
+        if args.smoke or args.resume:
+            ap.error("--measure_grad_ratio cannot be combined with --smoke or --resume")
+        args.ratio_lambdas = args.ratio_lambdas or [0.01, 0.03, 0.1, 0.3, 1.0, 3.0]
+    elif args.ratio_ckpt or args.ratio_lambdas:
+        ap.error("--ratio_ckpt / --ratio_lambdas only apply with --measure_grad_ratio")
     if args.prompt == "hq_pred" and not args.hq_pred_run:
         ap.error("--hq_pred_run is required for --prompt hq_pred")
     if args.prompt != "hq_pred" and args.hq_pred_run:
@@ -398,8 +478,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     args.max_steps = args.max_steps or (200 if args.smoke else 10000)
     args.warmup = args.warmup if args.warmup is not None else (20 if args.smoke else 200)
     args.amp = args.amp or ("none" if args.dry_run else "bf16")
-    args.run_name = args.run_name or (f"smoke_{args.prompt}_s{args.seed}" if args.smoke
-                                      else f"{args.prompt}_l3d{args.lambda_3d:g}_s{args.seed}")
+    smoke_name = (f"smoke_{args.prompt}_s{args.seed}" if args.lambda_3d == 0     # Proposal 1 name unchanged
+                  else f"smoke_{args.prompt}_l3d{args.lambda_3d:g}_s{args.seed}")
+    args.run_name = args.run_name or (smoke_name if args.smoke else f"{args.prompt}_l3d{args.lambda_3d:g}_s{args.seed}")
     if args.dry_run:
         args.num_workers = 0
     if args.smoke and args.max_steps <= 10:
@@ -438,6 +519,8 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     paths = paths_from_args(args)
+    if (args.lambda_3d > 0 or args.measure_grad_ratio) and not args.dry_run and not os.path.isfile(paths.d3dfr_ckpt):
+        raise FileNotFoundError(structure_loss.missing_files_message(paths))   # before any model loads
     device = get_device(args.dry_run)
     run_dir = f"{paths.runs_dir}/{args.run_name}"
     assert_writable(run_dir, paths)
@@ -455,10 +538,20 @@ def main(argv=None) -> int:
         raise ValueError("cache ft_train ids differ from splits.json")
 
     s = build_setup(args, paths, device)
+    if args.measure_grad_ratio is not None:
+        res = run_measure_grad_ratio(args, s, ds, paths)
+        log.info("structure grad ratio: median %.4g, share by lambda %s, suggested lambda %s",
+                 res["ratio_median"], res["share_by_lambda"], res["suggested_lambda_range_10_50pct"])
+        return 0
     config = {"args": {k: v for k, v in vars(args).items()}, "n_lora_modules": s.n_lora_modules,
               "merge_report": s.merge_report, "splits_sha256": splits["sha256"],
               "cache_settings": ds.reader.settings, "env": env_info(), "code": code_fingerprint(),
               "weights": {} if args.dry_run else weights_manifest(paths)}
+    if args.lambda_3d > 0:
+        config["structure"] = {"crop": dataclasses.asdict(s.structure_fn.crop),
+                               "coeffs": ["id", "exp"], "distance": "1 - cosine, summed over id and exp"}
+        if not args.dry_run:
+            config["weights"]["d3dfr"] = file_fingerprint(paths.d3dfr_ckpt)
     _check_run_dir(args, run_dir, config)
     os.makedirs(f"{run_dir}/ckpt", exist_ok=True)
 
@@ -480,7 +573,7 @@ def main(argv=None) -> int:
         smoke["iteration0"] = smoke_iteration0(s, paths, args)
         probe = to_device(torch.utils.data.default_collate([ds[k] for k in range(min(PROBE_N, len(ds)))]), device)
         smoke["probe_loss_start"] = probe_loss(s, probe)
-        hashes_before = hash_frozen(s.models, s.prompt_enc)
+        hashes_before = hash_frozen(s.models, s.prompt_enc, s.structure_fn)
 
     order = data.step_order(len(ds), args.max_steps, args.batch_size, args.seed)
     loader = DataLoader(ds, batch_sampler=[list(map(int, r)) for r in order[start:]],
@@ -492,13 +585,22 @@ def main(argv=None) -> int:
     t0, t_steps = time.time(), 0
     for step, batch in enumerate(loader, start=start):
         batch = to_device(batch, device)
-        parts = forward_losses(s, batch)
+        parts = forward_losses(s, batch, s.structure_fn)
+        log_now = step % args.log_every == 0
+        g_struct = None
+        if s.structure_fn is not None and log_now and step % args.struct_ratio_every == 0:
+            g_struct = torch.autograd.grad(s.weights["lambda_3d"] * parts["structure"], s.trainable,
+                                           retain_graph=True, allow_unused=True)
         parts["total"].backward()
         if args.smoke and step in (0, 10):
             (grads0 if step == 0 else grads10).update(per_tensor_grad_norms(s))
         lr = s.sched.get_last_lr()[0]
-        log_now = step % args.log_every == 0
         norms = grad_norms(s) if log_now else {}   # pre-clip
+        if g_struct is not None:                   # share = ||L * grad structure|| / ||grad rest||, pre-clip
+            n_s = _norm(g_struct)
+            n_r = _norm([p.grad if g is None else (-g if p.grad is None else p.grad - g)
+                         for p, g in zip(s.trainable, g_struct)])
+            norms.update({"grad_norm_structure": n_s, "grad_share_structure": n_s / n_r if n_r > 0 else float("inf")})
         gn_total = float(torch.nn.utils.clip_grad_norm_(s.trainable, args.grad_clip))
         s.opt.step()
         s.sched.step()
@@ -510,6 +612,7 @@ def main(argv=None) -> int:
         step_losses.append(total)
         if log_now:
             rec = {"step": step, "lr": lr, "loss": total, **{k: float(parts[k]) for k in ("mse", "dists", "id", "anchor")},
+                   **({"structure": float(parts["structure"]), **s.structure_fn.last} if s.structure_fn is not None else {}),
                    "grad_norm_total": gn_total, **norms, "it_s": t_steps / (time.time() - t0),
                    "max_mem_gb": torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0}
             log_f.write(json.dumps(rec) + "\n")
@@ -525,7 +628,7 @@ def main(argv=None) -> int:
     if not args.smoke:
         return 0
     smoke["gradients"] = check_grads(grads0, grads10)
-    after = hash_frozen(s.models, s.prompt_enc)
+    after = hash_frozen(s.models, s.prompt_enc, s.structure_fn)
     changed = sorted(k for k in hashes_before if hashes_before[k] != after.get(k)) + sorted(set(after) - set(hashes_before))
     smoke["frozen_weights"] = {"n_tensors": len(hashes_before), "changed": changed[:10], "pass": not changed}
     end = probe_loss(s, probe)

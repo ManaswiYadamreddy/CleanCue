@@ -147,10 +147,84 @@ def test_infer_refuses_wrong_codebook_and_supports_hq_modes(hqp_root):
     assert _infer(hqp_root, f"{hqp_root.runs_dir}/null", "null", "--split", "val") == 0
 
 
-def test_lambda_3d_not_implemented(hqp_root):
-    with pytest.raises(NotImplementedError):
-        _ft(hqp_root, "lq", ["--lambda_3d", "0.1"])
-    assert not os.path.exists(hqp_root.runs_dir)  # raised before anything was created
+def test_lambda_3d_missing_d3dfr_checkpoint_fails_early(hqp_root, tmp_path):
+    """Proposal 2 without the D3DFR file: clear error before any model loads or run dir is created."""
+    argv = ["--prompt", "lq", "--lambda_3d", "0.1", "--out_root", hqp_root.out_root, "--d3dfr_dir", str(tmp_path / "none")]
+    with pytest.raises(FileNotFoundError, match="prefetch_d3dfr.sh"):
+        finetune.main(argv)
+    with pytest.raises(FileNotFoundError, match="epoch_20.pth"):
+        finetune.main(["--prompt", "lq", "--measure_grad_ratio", "2", "--out_root", hqp_root.out_root,
+                       "--d3dfr_dir", str(tmp_path / "none")])
+    assert not os.path.exists(hqp_root.runs_dir)
+
+
+def test_lambda_3d_zero_never_builds_structure(hqp_root, monkeypatch):
+    """--lambda_3d 0 is the Proposal 1 path: no D3DFR, no new log keys, no new config keys, same run name."""
+    from hqprompt import structure_loss
+
+    def boom(*a, **k):
+        raise AssertionError("structure loss built with lambda_3d=0")
+    monkeypatch.setattr(structure_loss, "build_structure_loss", boom)
+    assert _ft(hqp_root, "lq") == 0
+    run = f"{hqp_root.runs_dir}/lq_l3d0_s0"
+    log = [json.loads(l) for l in open(f"{run}/train_log.jsonl")]
+    assert not any(k.startswith(("structure", "grad_norm_structure", "grad_share")) for r in log for k in r)
+    cfg = json.load(open(f"{run}/config.json"))
+    assert "structure" not in cfg and cfg["args"]["struct_ratio_every"] is None
+    with pytest.raises(SystemExit):  # Proposal-2-only flags are refused at lambda 0
+        _ft(hqp_root, "lq", ["--struct_ratio_every", "10"], name="y")
+    with pytest.raises(SystemExit):
+        _ft(hqp_root, "lq", ["--lambda_3d", "-1"], name="y")
+
+
+def test_lambda_3d_dry_run_smoke_and_logging(hqp_root):
+    assert _ft(hqp_root, "lq", ["--smoke", "--lambda_3d", "0.5", "--struct_ratio_every", "10"]) == 0
+    run = f"{hqp_root.runs_dir}/smoke_lq_l3d0.5_s0"
+    rep = json.load(open(f"{run}/smoke_report.json"))
+    assert rep["passed"]
+    assert rep["frozen_weights"]["changed"] == []
+    log = [json.loads(l) for l in open(f"{run}/train_log.jsonl")]
+    for r in log:
+        assert {"structure", "structure_id", "structure_exp", "grad_norm_structure", "grad_share_structure"} <= set(r)
+        assert r["structure"] > 0 and 0 < r["grad_share_structure"] < float("inf")
+    cfg = json.load(open(f"{run}/config.json"))
+    assert cfg["args"]["lambda_3d"] == 0.5 and cfg["structure"]["crop"]["resize_h"] == 258
+
+
+def test_lambda_3d_hash_frozen_covers_d3dfr(hqp_root):
+    paths = finetune.prepare_dry_run(hqp_root)
+    args = finetune.parse_args(["--prompt", "lq", "--lambda_3d", "0.5", "--dry_run", "--out_root", hqp_root.out_root])
+    s = finetune.build_setup(args, paths, torch.device("cpu"))
+    h = finetune.hash_frozen(s.models, s.prompt_enc, s.structure_fn)
+    assert any(k.startswith("structure.regressor.") for k in h)
+    assert set(h) - set(finetune.hash_frozen(s.models, s.prompt_enc)) == {k for k in h if k.startswith("structure.")}
+
+
+def test_lambda_3d_row_names_and_grad_ckpt(hqp_root):
+    assert _ft(hqp_root, "lq", ["--lambda_3d", "0.1", "--grad_ckpt_unet", "--grad_ckpt_vae",
+                                "--max_steps", "3", "--save_every", "3", "--log_every", "1", "--struct_ratio_every", "1"]) == 0
+    assert os.path.exists(f"{hqp_root.runs_dir}/lq_l3d0.1_s0/DONE")
+    assert _ft(hqp_root, "hq_pred", ["--lambda_3d", "0.1", "--max_steps", "2", "--save_every", "2",
+                                     *_prompt_args(hqp_root, "hq_pred")]) == 0
+    assert os.path.exists(f"{hqp_root.runs_dir}/hq_pred_l3d0.1_s0/DONE")
+
+
+def test_measure_grad_ratio(hqp_root):
+    assert finetune.main(["--prompt", "lq", "--dry_run", "--measure_grad_ratio", "3", "--out_root", hqp_root.out_root]) == 0
+    res = json.load(open(f"{hqp_root.checks_dir}/structure_ratio/lq_s0_init.json"))
+    assert res["n_batches"] == 3 and 0 < res["ratio_median"] < float("inf")
+    assert res["share_by_lambda"]["0.1"] == pytest.approx(0.1 * res["ratio_median"])
+    lo, hi = res["suggested_lambda_range_10_50pct"]
+    assert lo * res["ratio_median"] == pytest.approx(0.1) and hi * res["ratio_median"] == pytest.approx(0.5)
+    assert not os.path.exists(hqp_root.runs_dir)  # no run dir, no training
+    # from a trained checkpoint of the same prompt
+    assert _ft(hqp_root, "lq", name="r2") == 0
+    ck = f"{hqp_root.runs_dir}/r2/ckpt/step_000020"
+    assert finetune.main(["--prompt", "lq", "--dry_run", "--measure_grad_ratio", "2", "--ratio_ckpt", ck,
+                          "--out_root", hqp_root.out_root]) == 0
+    assert os.path.exists(f"{hqp_root.checks_dir}/structure_ratio/lq_s0_r2_step20.json")
+    with pytest.raises(SystemExit):
+        finetune.parse_args(["--prompt", "lq", "--ratio_ckpt", ck])
 
 
 def test_nonempty_run_dir_refused_and_hq_pred_needs_run(hqp_root):
