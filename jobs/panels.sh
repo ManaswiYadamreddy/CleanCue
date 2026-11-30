@@ -27,10 +27,11 @@ case "${PANEL:?set PANEL=p1|p2}" in
       --diff "Row4 (true HQ codes),Row2 base (LQ prompt)" \
       --select_by lpips --a "Row4 (true HQ codes)" --b "Row2 base (LQ prompt)" "$@" ;;
   p2)
-    python -m hqprompt.panels --name p2 --col "$OFF" --col "$ROW2" \
-      --col "Row6 L=0.1=$R/lq_l3d0.1_s0/outputs/step_10000/lq/val:$E/row6_l3d0.1" \
-      --col "Row6 L=0.3=$R/lq_l3d0.3_s0/outputs/step_10000/lq/val:$E/row6_l3d0.3" \
-      --diff "Row6 L=0.3,Row2 base (LQ prompt)" \
-      --select_by deg --a "Row6 L=0.3" --b "Row2 base (LQ prompt)" "$@" ;;
+    B2="Row2 base (no 3D loss)"; S1="Row6 +3D loss L=0.1"; S3="Row6 +3D loss L=0.3"
+    python -m hqprompt.panels --name p2 --col "$OFF" \
+      --col "$B2=$R/lq_l3d0_s0/outputs/step_10000/lq/val:$E/row2" \
+      --col "$S1=$R/lq_l3d0.1_s0/outputs/step_10000/lq/val:$E/row6_l3d0.1" \
+      --col "$S3=$R/lq_l3d0.3_s0/outputs/step_10000/lq/val:$E/row6_l3d0.3" \
+      --diff "$S3,$B2" --select_by deg --a "$S3" --b "$B2" "$@" ;;
   *) echo "unknown PANEL=$PANEL (p1|p2)"; exit 1 ;;
 esac
