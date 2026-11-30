@@ -59,6 +59,8 @@ def main(argv=None) -> int:
     ap.add_argument("--dataset_name", help="output folder name for --input_dir")
     ap.add_argument("--prompt_variant", choices=VARIANTS, default="normal")
     ap.add_argument("--vae_mode", choices=["sample", "mean"], default="sample")
+    ap.add_argument("--timestep", type=int, default=osdface.T_FIXED,
+                    help="UNet timestep for the one step (official 399; other values are an out-of-distribution probe)")
     ap.add_argument("--seed", type=int, default=114)
     ap.add_argument("--dtype", choices=["fp32", "bf16"], default="fp32", help="bf16 = autocast around UNet/VAE")
     ap.add_argument("--tf32", choices=["off", "on"], default="off")
@@ -86,7 +88,8 @@ def main(argv=None) -> int:
     n = len(files)
     assert n > 0, f"no images in {input_dir}"
 
-    out_dir = f"{paths.outputs_dir}/official/{dataset}_{args.prompt_variant}"
+    t_suffix = "" if args.timestep == osdface.T_FIXED else f"_t{args.timestep}"
+    out_dir = f"{paths.outputs_dir}/official/{dataset}_{args.prompt_variant}{t_suffix}"
     img_dir = assert_writable(f"{out_dir}/images", paths)
     if os.path.isdir(img_dir) and os.listdir(img_dir) and not args.overwrite:
         raise FileExistsError(f"{img_dir} is not empty; pass --overwrite to reuse it")
@@ -132,7 +135,7 @@ def main(argv=None) -> int:
                     torch.Generator(device).manual_seed(args.seed + zlib.crc32(stem.encode()))
                     if args.vae_mode == "sample" else None))
                 for x, stem in zip(x01, stems[sl])])
-            x0 = osdface.one_step(unet, z, prompt, alphas, amp_dtype=amp)
+            x0 = osdface.one_step(unet, z, prompt, alphas, t=args.timestep, amp_dtype=amp)
             out = osdface.vae_decode(vae, x0, amp_dtype=amp, clamp=True) * 0.5 + 0.5
             for img, stem in zip(out.clamp(0, 1).cpu(), stems[sl]):
                 to_pil(img).save(assert_writable(f"{img_dir}/{stem}.png", paths))
