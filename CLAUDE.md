@@ -62,17 +62,19 @@ Steps marked *once* save their results in `work/` and are not rerun unless the r
 | 4 | finetune `PROMPT=lq/null/hq_true` (rows 2/3/4, 10k steps, qsub) → `infer.sh --codes P --split val` → `evaluate.sh score ... --out_dir work/eval/row{2,3,4}` → `gate.sh` | per run | DONE 2026-11-27: **NO-GO** (strict and lenient). Rows 2/3/4 nearly identical: LPIPS 0.2408/0.2407/0.2397, Deg 31.62/31.62/31.61, MUSIQ 74.28/74.24/74.22. Row 4 wins only LPIPS (−0.001, significant but tiny); MUSIQ significantly lower than row 2 (−0.05); LMD gap is 2 detector outliers (13195, 47720). Row 2 vs 3 max per-image LPIPS diff 0.003 → prompt barely affects output. Step 5 on hold. Diagnosis 2026-11-29 (`evaluate.sh diff`, work/eval/diag, mean LPIPS between outputs): official normal vs shuffled codes 0.002, vs zero_code 0.008, vs zero_embed 0.022; row2 vs row3 0.003, row2 vs row4 0.004 (LPIPS to GT ≈ 0.24). → OSDFace largely ignores which codes are in the prompt; Proposal 1 as designed is a negative result. Lead with Proposal 2 |
 | 5 | `train_predictor.sh` (about 32 GB RAM) → finetune `PROMPT=hq_pred --hq_pred_run work/predictor/tf_s0` (row 5) | per run | pending |
 
-## Proposal 2: D3DFR structure loss (rows 6/7). Code written, NOT run. Row 6 is now the main comparison (vs row 2)
+## Proposal 2: D3DFR structure loss (rows 6/7). Code written; checks run 2026-11-29. Row 6 is now the main comparison (vs row 2)
 Design: `docs/code_plan.md` section 9. Loss = (1−cos) on D3DFR id (80) + exp (64) coefficients, using a fixed FFHQ-512 → 224 crop shared by the output and GT. Only `epoch_20.pth` is needed; **no BFM, no license form**. Not on SCC yet: goes to `work/model_cache/d3dfr/`.
 
 | # | Command (approval needed for each) | Status |
 |---|---|---|
-| p2-0 | `bash jobs/prefetch_d3dfr.sh` (no GPU; downloads + sha256 + strict load) | pending |
-| p2-1 | `bash jobs/check_d3dfr.sh` (GPU) → `work/checks/d3dfr_check.json`, `d3dfr_crops.png`. Exit 1 = failure: STOP | pending |
-| p2-2 | `bash jobs/structure_ratio.sh` and `RATIO_CKPT=work/runs/lq_l3d0_s0/ckpt/step_010000 bash jobs/structure_ratio.sh` → `work/checks/structure_ratio/*.json`. Pick 2-3 L with share 10-50% | pending |
-| p2-3 | `PROMPT=lq LAMBDA_3D=L bash jobs/smoke.sh` (run `smoke_lq_l3dL_s0`) | pending |
-| p2-4 | row 6: `qsub ... -v HQP_CODE=...,PROMPT=lq,LAMBDA_3D=L jobs/finetune.sh` → `infer.sh --run_dir work/runs/lq_l3dL_s0 --codes lq --split val` → `evaluate.sh score --restored_dir work/runs/lq_l3dL_s0/outputs/step_10000/lq/val/images --split val --metrics lpips dists deg lmd musiq --out_dir work/eval/row6_l3dL` → `evaluate.sh compare --a work/eval/row6_l3dL --b work/eval/row2 --out work/eval/row6_l3dL_vs_row2.json` | pending |
+| p2-0 | `bash jobs/prefetch_d3dfr.sh` (no GPU; downloads + sha256 + strict load) | DONE 2026-11-29 (sha256 ok, strict load, template diff 0) |
+| p2-1 | `bash jobs/check_d3dfr.sh` (GPU) → `work/checks/d3dfr_check.json`, `d3dfr_crops.png`. Exit 1 = failure: STOP | DONE 2026-11-29 (A40): PASS. GT-vs-GT 2e-7; jaw warp 4/8/16% → 0.0008/0.0031/0.0113 (100% above identical); fixed vs per-image crop cos id 0.983 / exp 0.991 (p10 0.976/0.973), 0 FAN failures; cost +126 ms/step, +1.2 GB at batch 2 |
+| p2-2 | `bash jobs/structure_ratio.sh` and `RATIO_CKPT=work/runs/lq_l3d0_s0/ckpt/step_010000 bash jobs/structure_ratio.sh` → `work/checks/structure_ratio/*.json`. Pick 2-3 L with share 10-50% | DONE 2026-11-29: ratio median 1.34 (init), 1.66 (row-2 ckpt) → L range 0.06–0.30. Chosen L = 0.1 (~17% share) and 0.3 (~50%). Note: structure loss on real outputs ≈ 0.2 vs 0.011 for a 16% jaw warp |
+| p2-3 | `PROMPT=lq LAMBDA_3D=L bash jobs/smoke.sh` (run `smoke_lq_l3dL_s0`) | DONE 2026-11-29 (L=0.1, A40): passed |
+| p2-4 | row 6: `qsub ... -v HQP_CODE=...,PROMPT=lq,LAMBDA_3D=L jobs/finetune.sh` → `infer.sh --run_dir work/runs/lq_l3dL_s0 --codes lq --split val` → `evaluate.sh score --restored_dir work/runs/lq_l3dL_s0/outputs/step_10000/lq/val/images --split val --metrics lpips dists deg lmd musiq --out_dir work/eval/row6_l3dL` → `evaluate.sh compare --a work/eval/row6_l3dL --b work/eval/row2 --out work/eval/row6_l3dL_vs_row2.json` | DONE 2026-11-29 seed 0 on **A40** (row 2 was L40S): vs row 2, Deg −0.113 [−0.134,−0.093] (L=0.1) / −0.223 [−0.259,−0.188] (L=0.3), LPIPS −0.0002/−0.0004 (sig.), DISTS n.s., LMD n.s., MUSIQ −0.07/−0.16 (sig. worse). Dose-response monotonic. Train structure loss fell only ~5–7% (0.19→0.18). A40 speed 1.38 it/s (~2 h/10k). Chosen L=0.3. Next: seed-1 runs of row 2 and row 6 on one GPU type |
 | p2-5 | row 7 (secondary, needs step 5): `PROMPT=hq_pred LAMBDA_3D=L` + `--hq_pred_run work/predictor/tf_s0` | pending |
+
+Panels (CPU, no GPU): `PANEL=p1|p2 bash jobs/panels.sh` → `work/panels/{p1,p2}/` (HQ | LQ | Official | rows | |A−B|×8 diff; 12 random + 6 best + 6 worst faces, captions from per_image.csv).
 
 Run directories are named `work/runs/{prompt}_l3d{L:g}_s{seed}` (Proposal 1: `l3d0`). Inference writes to `{run_dir}/outputs/step_N/{codes}/{dataset}/images`.
 
