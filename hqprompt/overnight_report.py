@@ -40,6 +40,15 @@ def _fmt(v, m=""):
     return f"{v:.4f}" if m in ("lpips", "dists", "") else f"{v:.3f}"
 
 
+def _sig(r) -> str:
+    """'*' = a significantly better, '!' = a significantly worse (CI excludes 0 on the bad side)."""
+    if r.get("a_significantly_better"):
+        return "*"
+    d = r.get("direction")
+    worse = d is not None and (r["lo"] > 0 if d < 0 else r["hi"] < 0)
+    return "!" if worse else ""
+
+
 def _write(path, text, paths):
     p = assert_writable(path, paths)
     with open(p, "w") as f:
@@ -92,7 +101,7 @@ def sweep_section(ev, out, paths, lines, plots):
     _write(f"{out}/sweep_diffs.csv", "\n".join(dcsv) + "\n", paths)
 
     cmps = ["row4_vs_row2", "row3_vs_row2", "row6_vs_row2", "off_shuffled_vs_off_normal"]
-    lines.append("\n**Paired bootstrap** (a - b, 95% CI; * = a significantly better)\n")
+    lines.append("\n**Paired bootstrap** (a - b, 95% CI; * = a significantly better, ! = significantly worse)\n")
     lines.append("| sev | comparison | " + " | ".join(("lpips", "deg", "musiq")) + " |")
     lines.append("|---|---|---|---|---|")
     gap = {c: [] for c in cmps}
@@ -106,7 +115,7 @@ def sweep_section(ev, out, paths, lines, plots):
             for m in ("lpips", "deg", "musiq"):
                 r = j["metrics"].get(m)
                 cells.append("-" if not r else f"{r['mean_diff']:+.4f} [{r['lo']:+.4f}, {r['hi']:+.4f}]"
-                             + ("*" if r.get("a_significantly_better") else ""))
+                             + _sig(r))
             gap[c].append(j["metrics"].get("deg", {}).get("mean_diff"))
             lines.append(f"| {k} | {c} | " + " | ".join(cells) + " |")
 
@@ -240,7 +249,7 @@ def main(argv=None) -> int:
         if not j:
             lines.append(f"- {f}: (no result)")
             continue
-        cells = [f"{m} {r['mean_diff']:+.4f} [{r['lo']:+.4f}, {r['hi']:+.4f}]" + ("*" if r.get("a_significantly_better") else "")
+        cells = [f"{m} {r['mean_diff']:+.4f} [{r['lo']:+.4f}, {r['hi']:+.4f}]" + _sig(r)
                  for m, r in sorted(j["metrics"].items())]
         lines.append(f"- {f}: " + "; ".join(cells))
     j = _load(f"{ev}/diff_row2na_vs_row4na.json")
