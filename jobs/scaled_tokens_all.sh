@@ -22,6 +22,17 @@ exec > >(tee -a "$HQP_ROOT/logs/scaled_tokens_all_$(date +%Y%m%d_%H%M%S).log") 2
 cd "$HQP_CODE"
 nvidia-smi
 
+# Fail fast if this PyTorch build (2.4.0+cu121: sm_50..sm_90) has no kernels for the GPU (e.g. Blackwell sm_120;
+# the L40S, sm_89, is fine: it runs the sm_86 kernels).
+python -c "
+import sys, torch
+cap = torch.cuda.get_device_capability(); arch = f'sm_{cap[0]}{cap[1]}'
+# a cubin for sm_XY runs on any GPU with the same major and minor >= Y (sm_86 code runs on the L40S, sm_89)
+built = [tuple(map(int, (a[3:-1], a[-1]))) for a in torch.cuda.get_arch_list() if a.startswith('sm_')]
+ok = any(M == cap[0] and m <= cap[1] for M, m in built)
+print(f'GPU {torch.cuda.get_device_name()} {arch}: {\"supported\" if ok else \"NOT supported\"} by torch {torch.__version__} ({torch.cuda.get_arch_list()})')
+sys.exit(0 if ok else 1)" || { echo "STOP: this GPU is not supported by the env's PyTorch. Request an L40S / A40 / A6000 / A100 / H100 session."; exit 1; }
+
 G=${TOKEN_GAIN:-3}; LR=${PROMPT_LR:-1e-3}; W=${W_ANCHOR:-0.3}; SEED=${SEED:-0}
 FLAGS=(--token_gain "$G" --prompt_lr "$LR" --w_anchor "$W" --seed "$SEED")
 TAG=$(python -c "print(f'tg{float(\"$G\"):g}_wa{float(\"$W\"):g}_plr{float(\"$LR\"):g}')")
