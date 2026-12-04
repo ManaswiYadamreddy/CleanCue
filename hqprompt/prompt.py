@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import Literal
 
+import math
+
 import torch
 import torch.nn as nn
 
@@ -56,16 +58,34 @@ def random_embedding_change_sd(seed: int = 0) -> dict[str, torch.Tensor]:
     return {k: torch.randn(*s, generator=g) * 0.05 for k, s in _EC_SHAPES.items()}
 
 
+GAIN_MODES = ("lq", "hq_true", "hq_pred")   # modes that may use the token gain / token norm
+RMS_EPS = 1e-6
+
+
 class PromptEncoder(nn.Module):
+    """token_gain / token_norm (scaled-token runs; off by default, so older runs rebuild unchanged):
+    tokens = proj(codebook[idx]) + pos, then (token_norm) each token divided by its own rms, then
+    (token_gain) multiplied by a learnable scalar exp(log_gain), initialised to token_gain.
+    Without token_norm the gain multiplies the official-scale tokens (rms ~0.027), so token_gain=3 is exactly
+    the x3 of the attention probe at init. With token_norm every token has rms = gain (e.g. 0.08 ~ x3)."""
+
     def __init__(self, mode: str, codebook: torch.Tensor | None, embedding_change_sd: dict | None,
-                 trainable: bool = True, null_init: Literal["pad", "zeros"] = "pad"):
+                 trainable: bool = True, null_init: Literal["pad", "zeros"] = "pad",
+                 token_gain: float | None = None, token_norm: bool = False):
         super().__init__()
         if mode not in MODES:
             raise ValueError(f"unknown prompt mode {mode!r}; expected one of {MODES}")
         if null_init not in ("pad", "zeros"):
             raise ValueError(f"unknown null_init {null_init!r}")
+        if (token_gain is not None or token_norm) and mode not in GAIN_MODES:
+            raise ValueError(f"token_gain/token_norm only apply to modes {GAIN_MODES}, not {mode!r}")
+        if token_norm and token_gain is None:
+            raise ValueError("token_norm needs token_gain (the target rms of each token)")
+        if token_gain is not None and not (math.isfinite(token_gain) and token_gain > 0):
+            raise ValueError(f"token_gain must be a finite number > 0, got {token_gain}")
         self.mode = mode
         self.n_tokens = N_TOKENS[mode]
+        self.token_norm = bool(token_norm)
 
         if mode == "null":
             if codebook is not None:
@@ -95,9 +115,19 @@ class PromptEncoder(nn.Module):
                 self.proj.requires_grad_(trainable)
                 self.pos = nn.Parameter(torch.zeros(256, 1024))
                 self.pos.requires_grad_(trainable)
+                if token_gain is not None:
+                    self.log_gain = nn.Parameter(torch.tensor(math.log(token_gain), dtype=torch.float32))
+                    self.log_gain.requires_grad_(trainable)
 
         assert all(p.dtype == torch.float32 for p in self.parameters())
         assert all(b.dtype == torch.float32 for b in self.buffers())
+
+    @property
+    def has_gain(self) -> bool:
+        return hasattr(self, "log_gain")
+
+    def gain(self) -> float | None:
+        return float(self.log_gain.detach().exp()) if self.has_gain else None
 
     @property
     def codebook_kind(self) -> str | None:
@@ -125,6 +155,10 @@ class PromptEncoder(nn.Module):
             out = self.proj(emb)
             if self.mode != "official":
                 out = out + self.pos[None]
+                if self.token_norm:
+                    out = out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + RMS_EPS)
+                if self.has_gain:
+                    out = out * self.log_gain.exp()
             return out
 
     def trainable_state_dict(self) -> dict[str, torch.Tensor]:

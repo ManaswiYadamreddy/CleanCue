@@ -286,3 +286,78 @@ def test_compute_losses_hook_and_weights():
     torch.testing.assert_close(hooked["total"], base["total"] + 1.0)
     base["total"].backward()
     assert out.grad is not None and x0.grad is not None
+
+
+# --------------------------------------------------------------------------- scaled tokens
+SCALED = ["--token_gain", "3", "--prompt_lr", "1e-2", "--w_anchor", "0.3"]
+
+
+@pytest.mark.parametrize("norm", [False, True])
+def test_scaled_tokens_smoke_names_groups_and_log(hqp_root, norm):
+    # with --token_norm the gain is the token rms itself: 0.1 (~x4 the official 0.027), as in a real run
+    extra = (["--token_gain", "0.1", "--token_norm", *SCALED[2:]] if norm else SCALED)
+    assert _ft(hqp_root, "lq", ["--smoke", *extra]) == 0
+    run = f"{hqp_root.runs_dir}/smoke_lq_{'tg0.1n' if norm else 'tg3'}_wa0.3_plr0.01_s0"
+    rep = json.load(open(f"{run}/smoke_report.json"))
+    assert rep["passed"], rep
+    log = [json.loads(l) for l in open(f"{run}/train_log.jsonl")]
+    assert {"token_gain", "lr_prompt", "grad_norm_gain"} <= set(log[0]) and log[0]["grad_norm_gain"] > 0
+    assert log[-1]["lr_prompt"] > log[-1]["lr"]              # the prompt group really has its own lr
+    keys = load_file(f"{run}/ckpt/step_000020/trainable.safetensors")
+    assert "prompt.log_gain" in keys
+    cfg = json.load(open(f"{run}/config.json"))["args"]
+    assert cfg["token_gain"] == (0.1 if norm else 3.0) and bool(cfg["token_norm"]) == norm and cfg["prompt_lr"] == 1e-2
+
+
+def test_scaled_tokens_param_groups(hqp_root):
+    paths = finetune.prepare_dry_run(hqp_root)
+    args = finetune.parse_args(["--prompt", "hq_true", *FAST, *SCALED, "--out_root", hqp_root.out_root])
+    s = finetune.build_setup(args, paths, "cpu")
+    g_lora, g_prompt = s.opt.param_groups
+    assert {id(p) for p in g_lora["params"]} == {id(p) for _, p in s.groups["lora"]}
+    assert {id(p) for p in g_prompt["params"]} == {id(p) for g in ("proj", "pos", "gain") for _, p in s.groups[g]}
+    assert [n for n, _ in s.groups["gain"]] == ["log_gain"] and g_lora["initial_lr"] == 1e-3 and g_prompt["initial_lr"] == 1e-2
+    # without the new flags: one group and no gain, exactly as rows 2-6
+    plain = finetune.build_setup(finetune.parse_args(["--prompt", "lq", *FAST, "--out_root", hqp_root.out_root]),
+                                 paths, "cpu")
+    assert len(plain.opt.param_groups) == 1 and plain.groups["gain"] == [] and not plain.prompt_enc.has_gain
+
+
+def test_scaled_tokens_run_names_and_refusals(hqp_root):
+    a = finetune.parse_args(["--prompt", "lq", "--token_gain", "3", "--w_anchor", "0.3", "--prompt_lr", "1e-3"])
+    assert a.run_name == "lq_l3d0_tg3_wa0.3_plr0.001_s0"
+    assert finetune.parse_args(["--prompt", "lq", "--w_anchor", "0.3"]).run_name == "lq_l3d0_wa0.3_s0"
+    assert finetune.parse_args(["--prompt", "lq"]).run_name == "lq_l3d0_s0"          # rows 2-6 unchanged
+    assert finetune.parse_args(["--prompt", "lq", "--lambda_3d", "0.3"]).run_name == "lq_l3d0.3_s0"
+    for bad in (["--prompt", "null", "--token_gain", "3"], ["--prompt", "lq", "--token_norm"],
+                ["--prompt", "lq", "--token_gain", "0"], ["--prompt", "lq", "--prompt_lr", "-1"]):
+        with pytest.raises(SystemExit):
+            finetune.parse_args(bad)
+
+
+def test_scaled_tokens_resume_infer_and_swap(hqp_root):
+    assert _ft(hqp_root, "hq_true", SCALED, name="st") == 0
+    run = f"{hqp_root.runs_dir}/st"
+    final = load_file(f"{run}/ckpt/step_000020/trainable.safetensors")
+    shutil.rmtree(f"{run}/ckpt/step_000020")
+    os.remove(f"{run}/DONE")
+    assert _ft(hqp_root, "hq_true", [*SCALED, "--resume", f"{run}/ckpt/step_000010"], name="st") == 0
+    resumed = load_file(f"{run}/ckpt/step_000020/trainable.safetensors")
+    for k in final:
+        torch.testing.assert_close(resumed[k], final[k], rtol=1e-4, atol=1e-6)
+    with pytest.raises(ValueError):   # resuming without the gain is a config change
+        _ft(hqp_root, "hq_true", ["--resume", f"{run}/ckpt/step_000010"], name="st")
+
+    # infer rebuilds the gain from config.json; own vs swapped codes give different images
+    assert _infer(hqp_root, run, "hq_true", "--split", "val") == 0
+    assert _infer(hqp_root, run, "hq_true", "--split", "val", "--swap_codes") == 0
+    from PIL import Image
+    own, swp = f"{run}/outputs/step_20/hq_true/val/images", f"{run}/outputs/step_20/hq_true_swap/val/images"
+    names = sorted(os.listdir(own))
+    assert names == sorted(os.listdir(swp))
+    assert any(not np.array_equal(np.asarray(Image.open(f"{own}/{n}")), np.asarray(Image.open(f"{swp}/{n}")))
+               for n in names)
+    assert json.load(open(f"{run}/outputs/step_20/hq_true_swap/val/meta.json"))["args"]["swap_codes"] is True
+    with pytest.raises(SystemExit):   # swap needs codes and the val split
+        _infer(hqp_root, run, "hq_true", "--input_dir", f"{hqp_root.out_root}/dry_run/imgs/lq",
+               "--dataset_name", "toy", "--hq_dir", f"{hqp_root.out_root}/dry_run/imgs/hq", "--swap_codes")

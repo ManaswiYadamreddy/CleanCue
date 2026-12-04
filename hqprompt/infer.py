@@ -35,6 +35,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     src.add_argument("--input_dir")
     ap.add_argument("--dataset_name", default=None, help="required with --input_dir")
     ap.add_argument("--hq_dir", default=None, help="clean images for --codes hq_true with --input_dir")
+    ap.add_argument("--swap_codes", action="store_true",
+                    help="--split val only: give every face the codes of the next face (np.roll by 1), to measure "
+                         "how much the output depends on the prompt content. Default out dir {codes}_swap")
     ap.add_argument("--amp", choices=["bf16", "none"], default=None, help="default: as in training")
     ap.add_argument("--batch_size", type=int, default=4)
     ap.add_argument("--out_dir", default=None, help="default {run_dir}/outputs/step_{step}/{codes}/{dataset}")
@@ -45,6 +48,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         ap.error("--input_dir needs --dataset_name")
     if args.codes == "hq_pred" and not args.hq_pred_run:
         ap.error("--codes hq_pred needs --hq_pred_run")
+    if args.swap_codes and (not args.split or args.codes == "null"):
+        ap.error("--swap_codes needs --split val and codes lq/hq_true/hq_pred")
     if args.codes == "hq_true" and args.input_dir and not args.hq_dir:
         ap.error("--codes hq_true with --input_dir needs --hq_dir")
     return args
@@ -93,6 +98,8 @@ def _val_inputs(args, paths: Paths, splits: dict):
         idx = np.asarray(rd.array(src), dtype=np.int64)
     elif args.codes == "hq_pred":
         idx = _pred_array(args.hq_pred_run, "val", [int(i) for i in ids])
+    if args.swap_codes:
+        idx = np.roll(idx, 1, axis=0)   # face k gets the codes of face k-1 (a derangement for N >= 2)
     return [f"{int(i):05d}" for i in ids], rd.array("lat_lq"), idx
 
 
@@ -125,12 +132,13 @@ def main(argv=None) -> int:
         paths = finetune.prepare_dry_run(paths)
 
     dataset = "val" if args.split else args.dataset_name
-    out_dir = assert_writable(args.out_dir or f"{args.run_dir}/outputs/step_{step}/{args.codes}/{dataset}", paths)
+    codes_dir = args.codes + ("_swap" if args.swap_codes else "")
+    out_dir = assert_writable(args.out_dir or f"{args.run_dir}/outputs/step_{step}/{codes_dir}/{dataset}", paths)
     os.makedirs(f"{out_dir}/images", exist_ok=True)
 
     models, report = finetune.load_models(paths, device, args.dry_run)
     n_mod = finetune.add_lora(models.unet, targs["lora_rank"], targs["lora_alpha"], args.dry_run)
-    pe = finetune.build_prompt_encoder(targs["prompt"], paths, args.dry_run, device)
+    pe = finetune.prompt_encoder_for_run(targs, paths, args.dry_run, device)
     ckpt = f"{args.run_dir}/ckpt/step_{step:06d}"
     finetune.load_trainable(ckpt, models.unet, pe)
     models.unet.eval()

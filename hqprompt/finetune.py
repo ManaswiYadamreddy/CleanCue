@@ -5,6 +5,8 @@ Everything the model sees as a prompt is built by `prompt.PromptEncoder`; this f
 Proposal 2 (rows 6/7): `--lambda_3d L > 0` adds L * structure_loss.StructureLoss (frozen D3DFR). With
 `--lambda_3d 0` (and no --measure_grad_ratio) no structure module is built and every code path is the
 Proposal 1 one. `--measure_grad_ratio N` measures ||grad structure|| / ||grad rest|| to choose L, then exits.
+Scaled-token runs: `--token_gain G [--token_norm]` puts a learnable gain on the prompt tokens (prompt.PromptEncoder),
+`--prompt_lr` gives the prompt parameters their own lr; with all three unset the earlier rows are reproduced.
 """
 from __future__ import annotations
 
@@ -68,10 +70,18 @@ def load_ec(paths: Paths, dry_run: bool) -> dict:
     return prompt_lib.random_embedding_change_sd(0) if dry_run else prompt_lib.load_embedding_change(paths)
 
 
-def build_prompt_encoder(mode: str, paths: Paths, dry_run: bool, device) -> prompt_lib.PromptEncoder:
+def build_prompt_encoder(mode: str, paths: Paths, dry_run: bool, device, token_gain: float | None = None,
+                         token_norm: bool = False) -> prompt_lib.PromptEncoder:
     kind = prompt_lib.CODEBOOK_FOR_MODE[mode]
     cb = load_codebook(kind, paths, dry_run) if kind else None
-    return prompt_lib.PromptEncoder(mode, cb, load_ec(paths, dry_run), trainable=True).to(device)
+    return prompt_lib.PromptEncoder(mode, cb, load_ec(paths, dry_run), trainable=True,
+                                    token_gain=token_gain, token_norm=bool(token_norm)).to(device)
+
+
+def prompt_encoder_for_run(targs: dict, paths: Paths, dry_run: bool, device) -> prompt_lib.PromptEncoder:
+    """Rebuild a run's prompt encoder from its saved config args (older runs have no token_gain/token_norm)."""
+    return build_prompt_encoder(targs["prompt"], paths, dry_run, device, targs.get("token_gain"),
+                                bool(targs.get("token_norm")))
 
 
 def count_attention(unet) -> int:
@@ -172,7 +182,10 @@ class Setup:
 
     @property
     def trainable(self) -> list[torch.Tensor]:
-        return [p for g in ("lora", "proj", "pos") for _, p in self.groups[g]]
+        return [p for g in GROUPS for _, p in self.groups[g]]
+
+
+GROUPS = ("lora", "proj", "pos", "gain")
 
 
 def forward_losses(s: Setup, batch: dict, structure_fn=None) -> dict:
@@ -194,13 +207,16 @@ def grad_norms(s: Setup) -> dict:
     def total(ps):
         gs = [p.grad.detach().float().norm() ** 2 for _, p in ps if p.grad is not None]
         return float(torch.stack(gs).sum().sqrt()) if gs else 0.0
-    return {"grad_norm_lora": total(s.groups["lora"]), "grad_norm_proj": total(s.groups["proj"]),
-            ("grad_norm_tokens" if s.prompt_enc.mode == "null" else "grad_norm_pos"): total(s.groups["pos"])}
+    out = {"grad_norm_lora": total(s.groups["lora"]), "grad_norm_proj": total(s.groups["proj"]),
+           ("grad_norm_tokens" if s.prompt_enc.mode == "null" else "grad_norm_pos"): total(s.groups["pos"])}
+    if s.groups["gain"]:
+        out["grad_norm_gain"] = total(s.groups["gain"])
+    return out
 
 
 def per_tensor_grad_norms(s: Setup) -> dict[str, float]:
     return {n: float(p.grad.detach().float().norm()) if p.grad is not None else 0.0
-            for g in ("lora", "proj", "pos") for n, p in s.groups[g]}
+            for g in GROUPS for n, p in s.groups[g]}
 
 
 def hash_frozen(models: osdface.OSDFaceModels, prompt_enc, structure_fn=None) -> dict[str, str]:
@@ -229,7 +245,7 @@ def build_setup(args, paths: Paths, device) -> Setup:
     if not args.dry_run:
         assert (report["n_pairs"], report["n_conv"]) == (278, 64), report
     n_mod = add_lora(models.unet, args.lora_rank, args.lora_alpha, args.dry_run)
-    pe = build_prompt_encoder(args.prompt, paths, args.dry_run, device)
+    pe = build_prompt_encoder(args.prompt, paths, args.dry_run, device, args.token_gain, bool(args.token_norm))
     loss_modules = losses.build_losses(paths, device, args.dry_run)
     structure_fn = (structure_loss.build_structure_loss(paths, device, args.dry_run)
                     if args.lambda_3d > 0 or args.measure_grad_ratio else None)
@@ -245,15 +261,23 @@ def build_setup(args, paths: Paths, device) -> Setup:
 
     groups = {"lora": [(n, p) for n, p in models.unet.named_parameters() if p.requires_grad],
               "proj": [(n, p) for n, p in pe.named_parameters() if p.requires_grad and n.startswith("proj.")],
-              "pos": [(n, p) for n, p in pe.named_parameters() if p.requires_grad and not n.startswith("proj.")]}
+              "pos": [(n, p) for n, p in pe.named_parameters()
+                      if p.requires_grad and not n.startswith("proj.") and n != "log_gain"],
+              "gain": [(n, p) for n, p in pe.named_parameters() if p.requires_grad and n == "log_gain"]}
     assert all("lora_" in n for n, _ in groups["lora"]) and len(groups["lora"]) == 2 * n_mod
     expected_prompt = {"lq": {"proj", "pos"}, "hq_true": {"proj", "pos"}, "hq_pred": {"proj", "pos"},
-                       "null": {"pos"}}[args.prompt]
-    assert {g for g in ("proj", "pos") if groups[g]} == expected_prompt, {g: len(v) for g, v in groups.items()}
+                       "null": {"pos"}}[args.prompt] | ({"gain"} if args.token_gain is not None else set())
+    assert {g for g in ("proj", "pos", "gain") if groups[g]} == expected_prompt, {g: len(v) for g, v in groups.items()}
     trainable = [p for g in groups.values() for _, p in g]
     assert all(p.dtype == torch.float32 for p in trainable), "trainable params must be fp32 (trap 5)"
 
-    opt = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.999), weight_decay=args.weight_decay)
+    if args.prompt_lr is None:   # one group, exactly as in the earlier runs (keeps their resume state valid)
+        param_groups = [{"params": trainable, "lr": args.lr}]
+    else:                        # LoRA at --lr; prompt projection, positions and gain at --prompt_lr
+        prompt_params = [p for g in ("proj", "pos", "gain") for _, p in groups[g]]
+        param_groups = [{"params": [p for _, p in groups["lora"]], "lr": args.lr},
+                        {"params": prompt_params, "lr": args.prompt_lr}]
+    opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.999), weight_decay=args.weight_decay)
     all_req = {id(p) for mod in (models.unet, models.vae, pe, *loss_modules.values(),
                                  *([structure_fn] if structure_fn is not None else []))
                for p in mod.parameters() if p.requires_grad}
@@ -437,6 +461,13 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--warmup", type=int, default=None, help="default 200 (20 with --smoke so the lr actually moves)")
     ap.add_argument("--weight_decay", type=float, default=0.0)
+    ap.add_argument("--prompt_lr", type=float, default=None,
+                    help="separate lr for the prompt projection / positions / gain (default: same as --lr, one group)")
+    ap.add_argument("--token_gain", type=float, default=None,
+                    help="scaled-token runs: learnable scalar gain on the prompt tokens, initialised to this value "
+                         "(lq/hq_true/hq_pred only)")
+    ap.add_argument("--token_norm", action="store_true", default=None,
+                    help="with --token_gain: rms-normalise each token first, so every token has rms = gain")
     ap.add_argument("--grad_clip", type=float, default=1.0)
     ap.add_argument("--save_every", type=int, default=2500)
     ap.add_argument("--log_every", type=int, default=10)
@@ -471,6 +502,14 @@ def parse_args(argv=None) -> argparse.Namespace:
         args.ratio_lambdas = args.ratio_lambdas or [0.01, 0.03, 0.1, 0.3, 1.0, 3.0]
     elif args.ratio_ckpt or args.ratio_lambdas:
         ap.error("--ratio_ckpt / --ratio_lambdas only apply with --measure_grad_ratio")
+    if args.token_gain is not None and (not np.isfinite(args.token_gain) or args.token_gain <= 0):
+        ap.error("--token_gain must be > 0")
+    if (args.token_gain is not None or args.token_norm) and args.prompt not in prompt_lib.GAIN_MODES:
+        ap.error(f"--token_gain/--token_norm only apply to --prompt {'/'.join(prompt_lib.GAIN_MODES)}")
+    if args.token_norm and args.token_gain is None:
+        ap.error("--token_norm needs --token_gain")
+    if args.prompt_lr is not None and args.prompt_lr <= 0:
+        ap.error("--prompt_lr must be > 0")
     if args.prompt == "hq_pred" and not args.hq_pred_run:
         ap.error("--hq_pred_run is required for --prompt hq_pred")
     if args.prompt != "hq_pred" and args.hq_pred_run:
@@ -480,7 +519,15 @@ def parse_args(argv=None) -> argparse.Namespace:
     args.amp = args.amp or ("none" if args.dry_run else "bf16")
     smoke_name = (f"smoke_{args.prompt}_s{args.seed}" if args.lambda_3d == 0     # Proposal 1 name unchanged
                   else f"smoke_{args.prompt}_l3d{args.lambda_3d:g}_s{args.seed}")
-    args.run_name = args.run_name or (smoke_name if args.smoke else f"{args.prompt}_l3d{args.lambda_3d:g}_s{args.seed}")
+    # Scaled-token / anchor / prompt-lr settings go into the default name, so these runs never collide with
+    # rows 2-6 (whose names, with all three at their defaults, are unchanged).
+    tag = ((f"_tg{args.token_gain:g}{'n' if args.token_norm else ''}" if args.token_gain is not None else "")
+           + (f"_wa{args.w_anchor:g}" if args.token_gain is not None or args.w_anchor != 1.0 else "")
+           + (f"_plr{args.prompt_lr:g}" if args.prompt_lr is not None else ""))
+    if args.smoke:
+        smoke_name = smoke_name[:-len(f"_s{args.seed}")] + f"{tag}_s{args.seed}"
+    args.run_name = args.run_name or (smoke_name if args.smoke
+                                      else f"{args.prompt}_l3d{args.lambda_3d:g}{tag}_s{args.seed}")
     if args.dry_run:
         args.num_workers = 0
     if args.smoke and args.max_steps <= 10:
@@ -613,6 +660,8 @@ def main(argv=None) -> int:
         if log_now:
             rec = {"step": step, "lr": lr, "loss": total, **{k: float(parts[k]) for k in ("mse", "dists", "id", "anchor")},
                    **({"structure": float(parts["structure"]), **s.structure_fn.last} if s.structure_fn is not None else {}),
+                   **({"lr_prompt": s.sched.get_last_lr()[1]} if len(s.opt.param_groups) > 1 else {}),
+                   **({"token_gain": s.prompt_enc.gain()} if s.prompt_enc.has_gain else {}),
                    "grad_norm_total": gn_total, **norms, "it_s": t_steps / (time.time() - t0),
                    "max_mem_gb": torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0}
             log_f.write(json.dumps(rec) + "\n")
