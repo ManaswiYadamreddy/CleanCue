@@ -44,7 +44,7 @@ source /projectnb/cs599bg/manaswi/CleanCue/jobs/env.sh
 ```
 - Batch jobs: `qsub -l gpus=1 -l gpu_c=8.0 -v HQP_CODE=/projectnb/cs599bg/manaswi/CleanCue,VAR=... jobs/X.sh`. `HQP_CODE` must be exported, because under qsub `BASH_SOURCE` points at the spool directory.
 - Logs go to `work/logs/`.
-- GPU: needs bf16 (Ampere or newer). The user has used an **L40S (46 GB)** session. If fine-tuning hits out-of-memory, add `--grad_ckpt_vae`.
+- GPU: needs bf16 (Ampere or newer) AND compute capability ≤ sm_90: torch 2.4.0+cu121 has no kernels for Blackwell (RTX PRO 6000, sm_120, queue `rp6k`) → "CUDA error: no kernel image is available" (seen 2026-12-04). Use L40S / A40 / A6000 / A100 / H100. The user has used an **L40S (46 GB)** session. If fine-tuning hits out-of-memory, add `--grad_ckpt_vae`.
 - Fixed 2026-11-27: `finetune.load_lora_state_dict` compared GPU vs CPU tensors (crashed infer/resume on GPU); now compares on the model's device.
 - `verify_cache.sh` must run on the same GPU type as `build_cache.sh`.
 
