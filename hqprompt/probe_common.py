@@ -131,7 +131,7 @@ def run_models(run_dir: str, paths: Paths, device, dry_run: bool, step: int | No
     step = pick_step(run_dir, step)
     models, report = finetune.load_models(paths, device, dry_run)
     n_mod = finetune.add_lora(models.unet, targs["lora_rank"], targs["lora_alpha"], dry_run)
-    pe = finetune.build_prompt_encoder(targs["prompt"], paths, dry_run, device)
+    pe = finetune.prompt_encoder_for_run(targs, paths, dry_run, device)
     ckpt = f"{run_dir}/ckpt/step_{step:06d}"
     finetune.load_trainable(ckpt, models.unet, pe)
     models.unet.requires_grad_(False).eval()

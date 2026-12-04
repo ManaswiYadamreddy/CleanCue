@@ -140,3 +140,47 @@ def test_trainable_state_dict_roundtrip():
     bad["pos"] = torch.zeros(10, 1024)
     with pytest.raises(ValueError):
         b.load_trainable_state_dict(bad)
+
+
+# --------------------------------------------------------------------------- scaled tokens
+def test_token_gain_scales_exactly_and_is_learnable():
+    base, enc = make("lq"), P.PromptEncoder("lq", make("lq").codebook, P.random_embedding_change_sd(0), token_gain=3.0)
+    idx = idx_for("lq")
+    torch.testing.assert_close(enc(idx), 3.0 * base(idx), rtol=1e-6, atol=1e-7)
+    assert enc.has_gain and abs(enc.gain() - 3.0) < 1e-6 and not base.has_gain and base.gain() is None
+    enc(idx).pow(2).sum().backward()
+    assert enc.log_gain.grad is not None and enc.log_gain.grad.abs() > 0
+    assert set(enc.trainable_state_dict()) == {"proj.conv1.weight", "proj.conv1.bias", "proj.conv2.weight",
+                                               "proj.conv2.bias", "pos", "log_gain"}
+
+
+def test_token_norm_gives_every_token_rms_gain():
+    cb = make("hq_true").codebook
+    enc = P.PromptEncoder("hq_true", cb, P.random_embedding_change_sd(0), token_gain=0.08, token_norm=True)
+    out = enc(idx_for("hq_true", 3))
+    rms = out.pow(2).mean(-1).sqrt()
+    torch.testing.assert_close(rms, torch.full_like(rms, 0.08), rtol=1e-4, atol=1e-6)
+
+
+def test_token_gain_roundtrip_and_refusals():
+    cb = make("lq").codebook
+    a = P.PromptEncoder("lq", cb, P.random_embedding_change_sd(0), token_gain=3.0)
+    with torch.no_grad():
+        a.log_gain.add_(0.5)
+        a.pos.normal_()
+    b = P.PromptEncoder("lq", cb, P.random_embedding_change_sd(1), token_gain=1.0)
+    b.load_trainable_state_dict(a.trainable_state_dict())
+    idx = idx_for("lq")
+    assert torch.equal(a(idx), b(idx))
+    with pytest.raises(KeyError):   # a plain encoder does not accept a gain checkpoint, and vice versa
+        make("lq").load_trainable_state_dict(a.trainable_state_dict())
+    with pytest.raises(KeyError):
+        b.load_trainable_state_dict(make("lq").trainable_state_dict())
+    for mode in ("official", "null"):
+        with pytest.raises(ValueError):
+            P.PromptEncoder(mode, None if mode == "null" else cb, P.random_embedding_change_sd(0), token_gain=3.0)
+    with pytest.raises(ValueError):
+        P.PromptEncoder("lq", cb, P.random_embedding_change_sd(0), token_norm=True)
+    for bad in (0.0, -1.0, float("inf")):
+        with pytest.raises(ValueError):
+            P.PromptEncoder("lq", cb, P.random_embedding_change_sd(0), token_gain=bad)

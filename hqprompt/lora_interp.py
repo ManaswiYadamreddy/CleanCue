@@ -72,6 +72,8 @@ def main(argv=None) -> int:
     diff = {k: (cfg_a["args"][k], cfg_b["args"][k]) for k in MATCH_ARGS if cfg_a["args"][k] != cfg_b["args"][k]}
     if diff:
         raise ValueError(f"runs differ in {diff}")
+    if any(c["args"].get("token_gain") is not None or c["args"].get("token_norm") for c in (cfg_a, cfg_b)):
+        raise ValueError("scaled-token runs (token_gain/token_norm) are not supported by lora_interp")
     ck = f"ckpt/step_{args.step:06d}"
     ta, tb = (load_file(f"{r}/{ck}/trainable.safetensors") for r in (args.run_a, args.run_b))
 

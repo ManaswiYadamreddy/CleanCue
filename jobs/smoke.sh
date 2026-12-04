@@ -17,4 +17,6 @@ source "$HQP_CODE/jobs/env.sh"
 exec > >(tee -a "$HQP_ROOT/logs/smoke_$(date +%Y%m%d_%H%M%S).log") 2>&1
 cd "$HQP_CODE"
 nvidia-smi
-python -m hqprompt.finetune --smoke --prompt "${PROMPT:-lq}" --seed "${SEED:-0}" --lambda_3d "${LAMBDA_3D:-0}" "$@"
+python -m hqprompt.finetune --smoke --prompt "${PROMPT:-lq}" --seed "${SEED:-0}" --lambda_3d "${LAMBDA_3D:-0}" \
+  ${TOKEN_GAIN:+--token_gain "$TOKEN_GAIN"} ${TOKEN_NORM:+--token_norm} \
+  ${PROMPT_LR:+--prompt_lr "$PROMPT_LR"} ${W_ANCHOR:+--w_anchor "$W_ANCHOR"} ${RUN_NAME:+--run_name "$RUN_NAME"} "$@"
