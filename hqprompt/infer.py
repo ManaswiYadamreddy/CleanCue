@@ -2,6 +2,8 @@
 
 Rebuilds the merged UNet + new LoRA + PromptEncoder exactly as in training, loads `trainable.safetensors`
 strictly, and runs the same one-step path. Refuses codes from a different codebook than the trained mode.
+Identity-prompt runs (finetune --id_prompt hq|lq) also embed each face's clean (hq) or input (lq) image with
+ArcFace; `--id_swap` gives face k the identity image of face k-1 (out dir suffix _idswap).
 """
 from __future__ import annotations
 
@@ -38,6 +40,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--swap_codes", action="store_true",
                     help="--split val only: give every face the codes of the next face (np.roll by 1), to measure "
                          "how much the output depends on the prompt content. Default out dir {codes}_swap")
+    ap.add_argument("--id_swap", action="store_true",
+                    help="identity-prompt runs: face k gets the identity embedding of face k-1 (np.roll by 1). "
+                         "Default out dir {codes}_idswap")
     ap.add_argument("--amp", choices=["bf16", "none"], default=None, help="default: as in training")
     ap.add_argument("--batch_size", type=int, default=4)
     ap.add_argument("--out_dir", default=None, help="default {run_dir}/outputs/step_{step}/{codes}/{dataset}")
@@ -119,6 +124,11 @@ def main(argv=None) -> int:
         cfg = json.load(f)
     targs = cfg["args"]
     check_codes_compatible(targs["prompt"], args.codes)
+    id_src = targs.get("id_prompt")
+    if args.id_swap and not id_src:
+        raise ValueError("--id_swap needs an identity-prompt run (finetune --id_prompt)")
+    if id_src == "hq" and args.input_dir and not args.hq_dir:
+        raise ValueError("this run uses the clean face's identity (--id_prompt hq): --input_dir needs --hq_dir")
     if bool(targs["dry_run"]) != args.dry_run:
         raise ValueError(f"run dry_run={targs['dry_run']} but infer --dry_run={args.dry_run}")
     step = pick_step(args.run_dir, args.step)
@@ -132,7 +142,7 @@ def main(argv=None) -> int:
         paths = finetune.prepare_dry_run(paths)
 
     dataset = "val" if args.split else args.dataset_name
-    codes_dir = args.codes + ("_swap" if args.swap_codes else "")
+    codes_dir = args.codes + ("_swap" if args.swap_codes else "") + ("_idswap" if args.id_swap else "")
     out_dir = assert_writable(args.out_dir or f"{args.run_dir}/outputs/step_{step}/{codes_dir}/{dataset}", paths)
     os.makedirs(f"{out_dir}/images", exist_ok=True)
 
@@ -140,8 +150,12 @@ def main(argv=None) -> int:
     n_mod = finetune.add_lora(models.unet, targs["lora_rank"], targs["lora_alpha"], args.dry_run)
     pe = finetune.prompt_encoder_for_run(targs, paths, args.dry_run, device)
     ckpt = f"{args.run_dir}/ckpt/step_{step:06d}"
-    finetune.load_trainable(ckpt, models.unet, pe)
+    embedder = finetune.build_id_embedder(paths, device, args.dry_run) if id_src else None
+    id_tok = finetune.build_id_tokens(targs, embedder, device) if id_src else None
+    finetune.load_trainable(ckpt, models.unet, pe, id_tok)
     models.unet.eval()
+    if id_tok is not None:
+        id_tok.eval()
 
     settings = _cache_settings(paths)
     with torch.no_grad():
@@ -153,6 +167,8 @@ def main(argv=None) -> int:
                         None if idx_all is None else torch.from_numpy(idx_all[s:s + args.batch_size]))
                        for s in range(0, len(names), args.batch_size))
             stems = [n for n in names]
+            if id_src:
+                id_files = [(data.ffhq_hq_path if id_src == "hq" else data.ffhq_lq_path)(paths, int(n)) for n in names]
         else:
             files = data.list_images(args.input_dir)
             stems = [os.path.splitext(n)[0] for n in files]
@@ -166,6 +182,9 @@ def main(argv=None) -> int:
             if args.codes == "hq_true" and hq_mode not in ("single", "double"):
                 raise ValueError(f"cache manifest has no valid hq_input_mode: {hq_mode!r}")
             pred = _pred_array(args.hq_pred_run, f"test_{dataset}", files) if args.codes == "hq_pred" else None
+            if id_src:
+                id_files = (_hq_files(args.hq_dir, files) if id_src == "hq"
+                            else [os.path.join(args.input_dir, n) for n in files])
             ds = data.ImageDataset(paths, files, source=args.input_dir, resize="official")
 
             def gen():
@@ -185,10 +204,17 @@ def main(argv=None) -> int:
                     yield [files[k] for k in rows], lat.cpu(), None if idx is None else idx.cpu()
             batches = gen()
 
+        if id_src and args.id_swap:
+            id_files = list(np.roll(np.array(id_files, dtype=object), 1))   # face k <- identity of face k-1
         to_pil, n_done = ToPILImage(), 0
         for bnames, lat, idx in batches:
             lat = lat.to(device)
-            prompt = pe(batch_size=lat.shape[0]) if pe.mode == "null" else pe(idx.to(device))
+            id_emb = None
+            if id_src:
+                imgs = torch.stack([data.load_image_01(f, resize="official")
+                                    for f in id_files[n_done:n_done + lat.shape[0]]]).to(device)
+                id_emb = finetune.id_embedding(embedder, imgs * 2 - 1)
+            prompt = finetune.full_prompt(pe, None if idx is None else idx.to(device), lat.shape[0], id_tok, id_emb)
             x0 = osdface.one_step(models.unet, lat, prompt, models.alphas_cumprod, amp_dtype=amp_dtype)
             out = osdface.vae_decode(models.vae, x0, amp_dtype=amp_dtype, clamp=True) * 0.5 + 0.5
             for name, img in zip(bnames, out.clamp(0, 1).cpu()):
@@ -199,6 +225,8 @@ def main(argv=None) -> int:
             "checkpoint": ckpt, "dataset": dataset, "n_images": n_done, "names_sha256": sha256_list(stems),
             "amp": amp if amp_dtype else "none", "n_lora_modules": n_mod, "merge_report": report,
             "cache_settings": settings, "train_code_sha": cfg["code"]["_all"],
+            "id_prompt": id_src, "id_swap": bool(args.id_swap),
+            "id_gain": None if id_tok is None else id_tok.gain(),
             "env": env_info(), "code": code_fingerprint()}
     atomic_write_json(f"{out_dir}/meta.json", meta, paths)
     log.info("wrote %d images to %s/images", n_done, out_dir)

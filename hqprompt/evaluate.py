@@ -20,7 +20,7 @@ import numpy as np
 from hqprompt.common import atomic_write_json, env_info
 from hqprompt.paths import Paths, add_path_args, assert_writable, paths_from_args
 
-DIRECTION = {"lpips": -1, "dists": -1, "deg": -1, "lmd": -1, "niqe": -1, "fid": -1,
+DIRECTION = {"lpips": -1, "dists": -1, "deg": -1, "id3d": -1, "lmd": -1, "niqe": -1, "fid": -1,
              "musiq": +1, "clipiqa": +1, "maniqa": +1, "psnr": +1, "ssim": +1}
 FULL_REF = ("lpips", "dists", "psnr", "ssim")
 NO_REF = ("musiq", "niqe", "clipiqa", "maniqa")
@@ -200,7 +200,7 @@ def cmd_score(args, paths: Paths) -> int:
         metrics.remove("fid")
         if not args.fid_ref:
             raise ValueError("metric 'fid' needs --fid_ref")
-    needs_hq = [m for m in metrics if m in FULL_REF + ("deg", "lmd")]
+    needs_hq = [m for m in metrics if m in FULL_REF + ("deg", "id3d", "lmd")]
     hq_dir = args.hq_dir
     if args.split:
         if args.split != "val":
@@ -226,13 +226,16 @@ def cmd_score(args, paths: Paths) -> int:
 
     dev = _device(args.device)
     iqa_names = [m for m in metrics if m in FULL_REF + NO_REF]
-    iqa = ident = lmdm = None
+    iqa = ident = lmdm = id3d = None
     if iqa_names:
         from hqprompt.metrics.iqa import IQAMetrics
         iqa = IQAMetrics(iqa_names, dev)
     if "deg" in metrics:
         from hqprompt.metrics.identity import IdentityDistance
         ident = IdentityDistance(paths, dev)
+    if "id3d" in metrics:
+        from hqprompt.metrics.identity3d import Identity3DDistance
+        id3d = Identity3DDistance(paths, dev)
     if "lmd" in metrics:
         from hqprompt.metrics.landmark import LandmarkDistance
         lmdm = LandmarkDistance(dev)
@@ -247,6 +250,8 @@ def cmd_score(args, paths: Paths) -> int:
         res = iqa.compute(x, h) if iqa else {}
         if ident:
             res["deg"] = ident.compute(x, h)["deg"]
+        if id3d:
+            res["id3d"] = id3d.compute(x, h)
         for m, v in res.items():
             for n, val in zip(chunk, v):
                 rows[n][m] = float(val)
@@ -285,6 +290,25 @@ def cmd_score(args, paths: Paths) -> int:
                           "reference": args.fid_ref}
     atomic_write_json(os.path.join(out_dir, "summary.json"), summary, paths)
     print(json.dumps({k: summary[k] for k in summary if k in ("metrics", "lmd", "fid")}, indent=2))
+    return 0
+
+
+# ----------------------------------------------------------------------------- fid
+def cmd_fid(args, paths: Paths) -> int:
+    """Dataset FID of --restored_dir against --fid_ref, merged into {out_dir}/summary.json (written by score first),
+    so `table` shows it. Kept separate from score so an FID failure cannot lose the per-image metrics."""
+    sj = os.path.join(args.out_dir, "summary.json")
+    if not os.path.isfile(sj):
+        raise FileNotFoundError(f"{sj}: run `score` into this out_dir first")
+    from hqprompt.metrics.fid import FIDScorer
+    scorer = FIDScorer(_device(args.device), paths)
+    value = scorer.compute(_image_dir(args.restored_dir), args.fid_ref)
+    with open(sj) as f:
+        summary = json.load(f)
+    summary["fid"] = {"value": value, "reference": args.fid_ref, "restored_dir": os.path.abspath(args.restored_dir),
+                      "ref_stats_cache_hit": scorer.cache_hit}
+    atomic_write_json(sj, summary, paths)
+    print(json.dumps(summary["fid"], indent=2))
     return 0
 
 
@@ -420,6 +444,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--batch_size", type=int, default=8)
     s.add_argument("--device")
 
+    fi = add("fid")
+    fi.add_argument("--restored_dir", required=True)
+    fi.add_argument("--fid_ref", required=True)
+    fi.add_argument("--out_dir", required=True, help="the score out_dir whose summary.json gets the FID")
+    fi.add_argument("--device")
+
     c = add("compare")
     c.add_argument("--a", required=True)
     c.add_argument("--b", required=True)
@@ -453,7 +483,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     paths = paths_from_args(args)
-    return {"score": cmd_score, "compare": cmd_compare, "gate": cmd_gate,
+    return {"score": cmd_score, "fid": cmd_fid, "compare": cmd_compare, "gate": cmd_gate,
             "diff": cmd_diff, "table": cmd_table}[args.cmd](args, paths)
 
 

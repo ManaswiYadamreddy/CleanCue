@@ -334,10 +334,11 @@ def write_synthetic_cache(paths: Paths, splits: dict, seed: int = 0) -> None:
 # --------------------------------------------------------------------------- datasets
 class FinetuneDataset(Dataset):
     def __init__(self, paths: Paths, split: str, prompt: Literal["lq", "hq_true", "hq_pred", "null", "official"],
-                 hq_pred_file: str | None = None):
+                 hq_pred_file: str | None = None, load_lq: bool = False):
+        """load_lq: also return the LQ image as "lq_pm1" (identity-prompt runs with --id_prompt lq)."""
         if split not in ("ft_train", "val"):
             raise ValueError(f"FinetuneDataset needs ft_train or val, got {split!r}")
-        self.paths, self.prompt = paths, prompt
+        self.paths, self.prompt, self.load_lq = paths, prompt, bool(load_lq)
         src = {"lq": "lq_idx", "hq_true": "hq_idx", "official": "lq_prompt77"}.get(prompt)
         self.reader = CacheReader(paths, split, ["lat_lq", "lat_teacher"] + ([src] if src else []))
         self.ids = self.reader.ids
@@ -367,6 +368,8 @@ class FinetuneDataset(Dataset):
                 "lat_teacher": torch.from_numpy(np.array(self.reader.array("lat_teacher")[k], dtype=np.float32))}
         if self.idx is not None:
             item["idx"] = torch.from_numpy(np.array(self.idx[k], dtype=np.int64))
+        if self.load_lq:
+            item["lq_pm1"] = load_image_01(ffhq_lq_path(self.paths, i)) * 2 - 1
         return item
 
 

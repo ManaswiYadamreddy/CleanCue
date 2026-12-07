@@ -177,3 +177,56 @@ class PromptEncoder(nn.Module):
                 if tuple(v.shape) != tuple(params[n].shape):
                     raise ValueError(f"{n}: shape {tuple(v.shape)} != {tuple(params[n].shape)}")
                 params[n].copy_(v.float())
+
+
+# --------------------------------------------------------------------------- identity prompt (idea 1)
+ID_SOURCES = ("hq", "lq")
+
+
+class IdentityTokens(nn.Module):
+    """K extra prompt tokens built from a face-recognition embedding e (B, in_dim), appended after the code tokens:
+
+        tokens = exp(log_gain) * rmsnorm(Linear(e).view(B, K, 1024))
+
+    Each token is rms-normalised, so its rms is exactly the gain (init `init_gain`, learnable). With the default
+    0.1 the identity tokens start ~4x the official code-token scale (rms 0.027) and ~10x below CLIP's (~1), i.e.
+    in the range where the attention probe saw the UNet respond without breaking. fp32, autocast off."""
+
+    def __init__(self, in_dim: int, n_tokens: int = 4, init_gain: float = 0.1, dim: int = 1024, seed: int = 0):
+        super().__init__()
+        if n_tokens < 1:
+            raise ValueError(f"n_tokens must be >= 1, got {n_tokens}")
+        if not (math.isfinite(init_gain) and init_gain > 0):
+            raise ValueError(f"init_gain must be a finite number > 0, got {init_gain}")
+        self.in_dim, self.n_tokens, self.dim = int(in_dim), int(n_tokens), int(dim)
+        self.proj = nn.Linear(self.in_dim, self.n_tokens * self.dim)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(seed)
+            nn.init.normal_(self.proj.weight, std=1.0 / math.sqrt(self.in_dim))
+            nn.init.zeros_(self.proj.bias)
+        self.log_gain = nn.Parameter(torch.tensor(math.log(init_gain), dtype=torch.float32))
+
+    def gain(self) -> float:
+        return float(self.log_gain.detach().exp())
+
+    def forward(self, emb: torch.Tensor) -> torch.Tensor:
+        if emb.ndim != 2 or emb.shape[1] != self.in_dim:
+            raise ValueError(f"identity embedding must be (B,{self.in_dim}), got {tuple(emb.shape)}")
+        with _autocast_off():
+            t = self.proj(emb.float()).view(emb.shape[0], self.n_tokens, self.dim)
+            t = t * torch.rsqrt(t.pow(2).mean(-1, keepdim=True) + RMS_EPS)
+            return t * self.log_gain.exp()
+
+    def trainable_state_dict(self) -> dict[str, torch.Tensor]:
+        return {n: p.detach().clone() for n, p in self.named_parameters()}
+
+    def load_trainable_state_dict(self, sd: dict) -> None:
+        params = dict(self.named_parameters())
+        if set(sd) != set(params):
+            raise KeyError(f"identity-token keys mismatch: missing {sorted(set(params) - set(sd))}, "
+                           f"unexpected {sorted(set(sd) - set(params))}")
+        with torch.no_grad():
+            for n, v in sd.items():
+                if tuple(v.shape) != tuple(params[n].shape):
+                    raise ValueError(f"{n}: shape {tuple(v.shape)} != {tuple(params[n].shape)}")
+                params[n].copy_(v.float())

@@ -7,6 +7,8 @@ Proposal 2 (rows 6/7): `--lambda_3d L > 0` adds L * structure_loss.StructureLoss
 Proposal 1 one. `--measure_grad_ratio N` measures ||grad structure|| / ||grad rest|| to choose L, then exits.
 Scaled-token runs: `--token_gain G [--token_norm]` puts a learnable gain on the prompt tokens (prompt.PromptEncoder),
 `--prompt_lr` gives the prompt parameters their own lr; with all three unset the earlier rows are reproduced.
+Identity-prompt runs (idea 1): `--id_prompt hq|lq` appends `--id_tokens K` tokens built from the ArcFace embedding
+of the clean (hq, oracle) or degraded (lq, control) face (prompt.IdentityTokens). Without --id_prompt nothing changes.
 """
 from __future__ import annotations
 
@@ -133,17 +135,55 @@ def load_lora_state_dict(unet, sd: dict) -> None:
         raise RuntimeError(f"LoRA load did not round-trip for {len(bad)} tensors, e.g. {bad[:3]}")
 
 
-def load_trainable(ckpt_dir: str, unet, prompt_enc) -> int:
-    """Load trainable.safetensors strictly (both prefixes). Returns the step stored in state.json."""
+def load_trainable(ckpt_dir: str, unet, prompt_enc, id_tok=None) -> int:
+    """Load trainable.safetensors strictly (lora., prompt. and, for identity-prompt runs, idtok.).
+    Returns the step stored in state.json."""
     tensors = load_file(f"{ckpt_dir}/trainable.safetensors")
-    split = {p: {k[len(p) + 1:]: v for k, v in tensors.items() if k.startswith(p + ".")} for p in ("lora", "prompt")}
+    prefixes = ("lora", "prompt") + (("idtok",) if id_tok is not None else ())
+    split = {p: {k[len(p) + 1:]: v for k, v in tensors.items() if k.startswith(p + ".")} for p in prefixes}
     stray = [k for k in tensors if k.split(".", 1)[0] not in split]
     if stray:
         raise KeyError(f"unexpected keys in {ckpt_dir}/trainable.safetensors: {stray[:5]}")
     load_lora_state_dict(unet, split["lora"])
     prompt_enc.load_trainable_state_dict(split["prompt"], strict=True)
+    if id_tok is not None:
+        id_tok.load_trainable_state_dict(split["idtok"])
     with open(f"{ckpt_dir}/state.json") as f:
         return int(json.load(f)["step"])
+
+
+# --------------------------------------------------------------------------- identity prompt (idea 1)
+def build_id_embedder(paths: Paths, device, dry_run: bool) -> nn.Module:
+    """The face-recognition net whose embedding feeds the identity tokens: the same ArcFace as the ID loss."""
+    m = losses.StubID() if dry_run else losses.ArcFaceID(paths, device=device)
+    return losses._freeze(m.to(device))
+
+
+@torch.no_grad()
+def id_embedding(embedder: nn.Module, img_pm1: torch.Tensor) -> torch.Tensor:
+    return embedder.embed((img_pm1.float().clamp(-1, 1) + 1) / 2).float()
+
+
+def id_embed_dim(embedder: nn.Module, device) -> int:
+    return int(id_embedding(embedder, torch.zeros(1, 3, 112, 112, device=device)).shape[-1])
+
+
+def build_id_tokens(targs: dict, embedder: nn.Module, device) -> prompt_lib.IdentityTokens | None:
+    """Rebuild a run's identity tokens from its config args (None for runs without --id_prompt)."""
+    if not targs.get("id_prompt"):
+        return None
+    return prompt_lib.IdentityTokens(id_embed_dim(embedder, device), targs["id_tokens"], targs["id_gain"],
+                                     seed=targs.get("seed", 0)).to(device)
+
+
+def full_prompt(prompt_enc, idx, batch_size: int, id_tok=None, id_emb=None) -> torch.Tensor:
+    """Code/null tokens from prompt_enc, then (identity-prompt runs) the identity tokens appended."""
+    p = prompt_enc(batch_size=batch_size) if prompt_enc.mode == "null" else prompt_enc(idx)
+    if id_tok is None:
+        return p
+    if id_emb is None:
+        raise ValueError("identity-prompt run needs id_emb")
+    return torch.cat([p, id_tok(id_emb)], dim=1)
 
 
 # --------------------------------------------------------------------------- losses
@@ -179,19 +219,21 @@ class Setup:
     n_lora_modules: int
     merge_report: dict
     structure_fn: structure_loss.StructureLoss | None = None    # None <=> Proposal 1 path
+    id_tok: prompt_lib.IdentityTokens | None = None             # None <=> no identity prompt
+    id_source: str | None = None                                # "hq" | "lq" (batch key hq_pm1 / lq_pm1)
 
     @property
     def trainable(self) -> list[torch.Tensor]:
         return [p for g in GROUPS for _, p in self.groups[g]]
 
 
-GROUPS = ("lora", "proj", "pos", "gain")
+GROUPS = ("lora", "proj", "pos", "gain", "idtok")
 
 
 def forward_losses(s: Setup, batch: dict, structure_fn=None) -> dict:
     B = batch["lat_lq"].shape[0]
-    pe = s.prompt_enc
-    prompt = pe(batch_size=B) if pe.mode == "null" else pe(batch["idx"])          # fp32, outside autocast
+    id_emb = (id_embedding(s.loss_modules["id"], batch[f"{s.id_source}_pm1"]) if s.id_tok is not None else None)
+    prompt = full_prompt(s.prompt_enc, batch.get("idx"), B, s.id_tok, id_emb)       # fp32, outside autocast
     x0 = osdface.one_step(s.models.unet, batch["lat_lq"], prompt, s.models.alphas_cumprod, amp_dtype=s.amp_dtype)
     out = osdface.vae_decode(s.models.vae, x0, amp_dtype=s.amp_dtype, clamp=False)  # grads flow through the decoder
     if torch.is_grad_enabled():
@@ -211,6 +253,8 @@ def grad_norms(s: Setup) -> dict:
            ("grad_norm_tokens" if s.prompt_enc.mode == "null" else "grad_norm_pos"): total(s.groups["pos"])}
     if s.groups["gain"]:
         out["grad_norm_gain"] = total(s.groups["gain"])
+    if s.groups["idtok"]:
+        out["grad_norm_idtok"] = total(s.groups["idtok"])
     return out
 
 
@@ -249,6 +293,7 @@ def build_setup(args, paths: Paths, device) -> Setup:
     loss_modules = losses.build_losses(paths, device, args.dry_run)
     structure_fn = (structure_loss.build_structure_loss(paths, device, args.dry_run)
                     if args.lambda_3d > 0 or args.measure_grad_ratio else None)
+    id_tok = build_id_tokens(vars(args), loss_modules["id"], device)
 
     if args.grad_ckpt_unet:
         assert_no_dropout(models.unet)
@@ -263,7 +308,8 @@ def build_setup(args, paths: Paths, device) -> Setup:
               "proj": [(n, p) for n, p in pe.named_parameters() if p.requires_grad and n.startswith("proj.")],
               "pos": [(n, p) for n, p in pe.named_parameters()
                       if p.requires_grad and not n.startswith("proj.") and n != "log_gain"],
-              "gain": [(n, p) for n, p in pe.named_parameters() if p.requires_grad and n == "log_gain"]}
+              "gain": [(n, p) for n, p in pe.named_parameters() if p.requires_grad and n == "log_gain"],
+              "idtok": [] if id_tok is None else [(f"idtok.{n}", p) for n, p in id_tok.named_parameters()]}
     assert all("lora_" in n for n, _ in groups["lora"]) and len(groups["lora"]) == 2 * n_mod
     expected_prompt = {"lq": {"proj", "pos"}, "hq_true": {"proj", "pos"}, "hq_pred": {"proj", "pos"},
                        "null": {"pos"}}[args.prompt] | ({"gain"} if args.token_gain is not None else set())
@@ -274,12 +320,13 @@ def build_setup(args, paths: Paths, device) -> Setup:
     if args.prompt_lr is None:   # one group, exactly as in the earlier runs (keeps their resume state valid)
         param_groups = [{"params": trainable, "lr": args.lr}]
     else:                        # LoRA at --lr; prompt projection, positions and gain at --prompt_lr
-        prompt_params = [p for g in ("proj", "pos", "gain") for _, p in groups[g]]
+        prompt_params = [p for g in ("proj", "pos", "gain", "idtok") for _, p in groups[g]]
         param_groups = [{"params": [p for _, p in groups["lora"]], "lr": args.lr},
                         {"params": prompt_params, "lr": args.prompt_lr}]
     opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.999), weight_decay=args.weight_decay)
     all_req = {id(p) for mod in (models.unet, models.vae, pe, *loss_modules.values(),
-                                 *([structure_fn] if structure_fn is not None else []))
+                                 *([structure_fn] if structure_fn is not None else []),
+                                 *([id_tok] if id_tok is not None else []))
                for p in mod.parameters() if p.requires_grad}
     assert {id(p) for p in trainable} == all_req == {id(p) for g in opt.param_groups for p in g["params"]}, \
         "optimizer params differ from the set of requires_grad params"
@@ -293,7 +340,7 @@ def build_setup(args, paths: Paths, device) -> Setup:
     weights = {"w_mse": args.w_mse, "w_dists": args.w_dists, "w_id": args.w_id, "w_anchor": args.w_anchor,
                "lambda_3d": args.lambda_3d}
     return Setup(models, pe, loss_modules, weights, amp_dtype, device, opt, sched, groups, n_mod, report,
-                 structure_fn)
+                 structure_fn, id_tok, args.id_prompt)
 
 
 # --------------------------------------------------------------------------- dry-run data
@@ -331,6 +378,8 @@ def save_checkpoint(run_dir: str, step: int, s: Setup, paths: Paths) -> str:
     os.makedirs(tmp)
     tensors = {f"lora.{k}": v.contiguous().cpu() for k, v in lora_state_dict(s.models.unet).items()}
     tensors.update({f"prompt.{k}": v.contiguous().cpu() for k, v in s.prompt_enc.trainable_state_dict().items()})
+    if s.id_tok is not None:
+        tensors.update({f"idtok.{k}": v.contiguous().cpu() for k, v in s.id_tok.trainable_state_dict().items()})
     save_file(tensors, f"{tmp}/trainable.safetensors")
     torch.save(s.opt.state_dict(), f"{tmp}/optimizer.pt")
     torch.save(s.sched.state_dict(), f"{tmp}/scheduler.pt")
@@ -345,7 +394,7 @@ def save_checkpoint(run_dir: str, step: int, s: Setup, paths: Paths) -> str:
 
 
 def resume_checkpoint(ckpt_dir: str, s: Setup) -> int:
-    step = load_trainable(ckpt_dir, s.models.unet, s.prompt_enc)
+    step = load_trainable(ckpt_dir, s.models.unet, s.prompt_enc, s.id_tok)
     s.opt.load_state_dict(torch.load(f"{ckpt_dir}/optimizer.pt", map_location=s.device, weights_only=True))
     s.sched.load_state_dict(torch.load(f"{ckpt_dir}/scheduler.pt", weights_only=True))
     rng = torch.load(f"{ckpt_dir}/rng.pt", weights_only=True)
@@ -408,7 +457,7 @@ def run_measure_grad_ratio(args, s: Setup, ds, paths: Paths) -> dict:
     {checks_dir}/structure_ratio/{prompt}_s{seed}_{tag}.json and returns it."""
     tag = "init"
     if args.ratio_ckpt:
-        step = load_trainable(args.ratio_ckpt, s.models.unet, s.prompt_enc)
+        step = load_trainable(args.ratio_ckpt, s.models.unet, s.prompt_enc, s.id_tok)
         tag = f"{os.path.basename(os.path.dirname(os.path.dirname(os.path.realpath(args.ratio_ckpt))))}_step{step}"
     order = data.step_order(len(ds), args.measure_grad_ratio, args.batch_size, args.seed)
     rows = []
@@ -468,6 +517,12 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "(lq/hq_true/hq_pred only)")
     ap.add_argument("--token_norm", action="store_true", default=None,
                     help="with --token_gain: rms-normalise each token first, so every token has rms = gain")
+    ap.add_argument("--id_prompt", choices=prompt_lib.ID_SOURCES, default=None,
+                    help="identity-prompt runs: append identity tokens from the ArcFace embedding of the clean face "
+                         "(hq, oracle) or of the degraded input (lq, control)")
+    ap.add_argument("--id_tokens", type=int, default=None, help="with --id_prompt: number of identity tokens (default 4)")
+    ap.add_argument("--id_gain", type=float, default=None,
+                    help="with --id_prompt: initial rms of each identity token (learnable; default 0.1)")
     ap.add_argument("--grad_clip", type=float, default=1.0)
     ap.add_argument("--save_every", type=int, default=2500)
     ap.add_argument("--log_every", type=int, default=10)
@@ -508,6 +563,15 @@ def parse_args(argv=None) -> argparse.Namespace:
         ap.error(f"--token_gain/--token_norm only apply to --prompt {'/'.join(prompt_lib.GAIN_MODES)}")
     if args.token_norm and args.token_gain is None:
         ap.error("--token_norm needs --token_gain")
+    if args.id_prompt is None and (args.id_tokens is not None or args.id_gain is not None):
+        ap.error("--id_tokens / --id_gain need --id_prompt")
+    if args.id_prompt is not None:
+        args.id_tokens = 4 if args.id_tokens is None else args.id_tokens
+        args.id_gain = 0.1 if args.id_gain is None else args.id_gain
+        if args.id_tokens < 1:
+            ap.error("--id_tokens must be >= 1")
+        if not (np.isfinite(args.id_gain) and args.id_gain > 0):
+            ap.error("--id_gain must be > 0")
     if args.prompt_lr is not None and args.prompt_lr <= 0:
         ap.error("--prompt_lr must be > 0")
     if args.prompt == "hq_pred" and not args.hq_pred_run:
@@ -521,7 +585,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                   else f"smoke_{args.prompt}_l3d{args.lambda_3d:g}_s{args.seed}")
     # Scaled-token / anchor / prompt-lr settings go into the default name, so these runs never collide with
     # rows 2-6 (whose names, with all three at their defaults, are unchanged).
-    tag = ((f"_tg{args.token_gain:g}{'n' if args.token_norm else ''}" if args.token_gain is not None else "")
+    tag = ((f"_id{args.id_prompt}{args.id_tokens}" if args.id_prompt else "")
+           + (f"_tg{args.token_gain:g}{'n' if args.token_norm else ''}" if args.token_gain is not None else "")
            + (f"_wa{args.w_anchor:g}" if args.token_gain is not None or args.w_anchor != 1.0 else "")
            + (f"_plr{args.prompt_lr:g}" if args.prompt_lr is not None else ""))
     if args.smoke:
@@ -580,7 +645,8 @@ def main(argv=None) -> int:
     if splits["source"] != "ffhq":
         raise ValueError(f"finetune only trains on FFHQ splits, got source={splits['source']!r}")
     ds = data.FinetuneDataset(paths, "ft_train", args.prompt,
-                              _hq_pred_file(args, splits) if args.prompt == "hq_pred" else None)
+                              _hq_pred_file(args, splits) if args.prompt == "hq_pred" else None,
+                              load_lq=args.id_prompt == "lq")
     if not np.array_equal(ds.ids, data.split_ids(splits, "ft_train")):
         raise ValueError("cache ft_train ids differ from splits.json")
 
@@ -662,6 +728,7 @@ def main(argv=None) -> int:
                    **({"structure": float(parts["structure"]), **s.structure_fn.last} if s.structure_fn is not None else {}),
                    **({"lr_prompt": s.sched.get_last_lr()[1]} if len(s.opt.param_groups) > 1 else {}),
                    **({"token_gain": s.prompt_enc.gain()} if s.prompt_enc.has_gain else {}),
+                   **({"id_gain": s.id_tok.gain()} if s.id_tok is not None else {}),
                    "grad_norm_total": gn_total, **norms, "it_s": t_steps / (time.time() - t0),
                    "max_mem_gb": torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0}
             log_f.write(json.dumps(rec) + "\n")

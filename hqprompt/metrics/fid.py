@@ -66,15 +66,21 @@ class FIDScorer:
         self.metric = pyiqa.create_metric("fid", device=self.device)
         self.cache_hit: bool | None = None
 
-    def _features(self, d: str) -> np.ndarray:
-        model = None
-        for attr in ("feature_extractor", "inception", "model", "net"):
+    def inception(self) -> torch.nn.Module:
+        """The InceptionV3 module. In pyiqa 0.1.12 it is metric.net.model: metric.net is the FID *wrapper*, whose
+        forward takes folder paths, so it must not be passed to get_folder_features."""
+        net = getattr(self.metric, "net", None)
+        inner = getattr(net, "model", None)
+        if isinstance(inner, torch.nn.Module) and type(inner).__name__ == "InceptionV3":
+            return inner
+        for attr in ("feature_extractor", "inception"):
             if isinstance(getattr(self.metric, attr, None), torch.nn.Module):
-                model = getattr(self.metric, attr)
-                break
-        if model is None:
-            raise RuntimeError("could not find the Inception feature extractor on the pyiqa fid metric")
-        return np.asarray(self._get_features(d, model, device=self.device))
+                return getattr(self.metric, attr)
+        raise RuntimeError("could not find the InceptionV3 feature extractor on the pyiqa fid metric "
+                           f"(metric.net is {type(net).__name__})")
+
+    def _features(self, d: str) -> np.ndarray:
+        return np.asarray(self._get_features(d, self.inception(), device=self.device, num_workers=4))
 
     @torch.no_grad()
     def compute(self, restored_dir: str, reference_dir: str) -> float:
