@@ -27,7 +27,11 @@ def test_dry_run_writes_everything(hqp_root):
         assert os.path.exists(f"{c}/{f}"), f
     c1 = json.load(open(f"{c}/c1.json"))
     assert c1["recommended_hq_input_mode"] in ("single", "double")
-    assert len(c1["table"]) == 2 * 2 * 2 * 2 and len(c1["ids"]) == 8 and c1["lpips_available"] is False
+    assert len(c1["table"]) == 2 * 2 * 2 * 2 and len(c1["ids"]) == 8
+    # LPIPS is optional in C1: available iff pyiqa imports (true on SCC, false on a bare Mac env)
+    import importlib.util
+    assert c1["lpips_available"] is (importlib.util.find_spec("pyiqa") is not None)
+    assert (c1["lpips_unavailable_reason"] is None) == c1["lpips_available"]
     assert json.load(open(f"{c}/c2.json"))["valid"] == c1["c1_pass"]
     c3 = json.load(open(f"{c}/c3.json"))
     assert c3["n_fit_faces"] == 6 and c3["n_test_faces"] == 2 and "top5" in c3["linear"]

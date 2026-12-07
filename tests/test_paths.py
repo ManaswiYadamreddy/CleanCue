@@ -8,6 +8,7 @@ from hqprompt.paths import assert_writable, get_paths, safe_torch_load
 
 def test_precedence(monkeypatch, tmp_path):
     monkeypatch.setenv("HQP_ROOT", str(tmp_path / "env"))
+    monkeypatch.delenv("HQP_MODEL_CACHE", raising=False)   # env.sh exports it; this test checks the default
     assert get_paths().out_root == str(tmp_path / "env")
     assert get_paths(out_root=str(tmp_path / "ovr")).out_root == str(tmp_path / "ovr")
     assert get_paths().model_cache == str(tmp_path / "env" / "model_cache")

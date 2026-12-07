@@ -5,7 +5,7 @@ import os
 import numpy as np
 import pytest
 import torch
-from safetensors.torch import load_file
+from safetensors.torch import load as _st_load, load_file
 
 from hqprompt import prompt as prompt_lib
 
@@ -68,11 +68,12 @@ def test_id_prompt_train_resume_infer_swap(hqp_root, src):
     name = f"id{src}"
     assert _ft(hqp_root, "--id_prompt", src, "--run_name", name) == 0
     run = f"{hqp_root.runs_dir}/{name}"
-    keys = load_file(f"{run}/ckpt/step_000020/trainable.safetensors").keys()
-    assert {"idtok.proj.weight", "idtok.proj.bias", "idtok.log_gain"} <= set(keys)
+    # read without mmap: on NFS a deleted file that is still mapped blocks the rmtree below
+    with open(f"{run}/ckpt/step_000020/trainable.safetensors", "rb") as f:
+        ref = _st_load(f.read())
+    assert {"idtok.proj.weight", "idtok.proj.bias", "idtok.log_gain"} <= set(ref)
     # resume from step 10 reproduces the final weights
     import shutil
-    ref = load_file(f"{run}/ckpt/step_000020/trainable.safetensors")
     shutil.rmtree(f"{run}/ckpt/step_000020")
     assert _ft(hqp_root, "--id_prompt", src, "--run_name", name, "--resume", f"{run}/ckpt/step_000010") == 0
     again = load_file(f"{run}/ckpt/step_000020/trainable.safetensors")

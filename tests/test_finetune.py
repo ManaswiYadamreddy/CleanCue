@@ -5,7 +5,7 @@ import shutil
 import numpy as np
 import pytest
 import torch
-from safetensors.torch import load_file
+from safetensors.torch import load as _st_load, load_file
 
 pytest.importorskip("diffusers")
 pytest.importorskip("peft")
@@ -14,6 +14,13 @@ from hqprompt import data, finetune, infer, osdface  # noqa: E402
 
 FAST = ["--dry_run", "--max_steps", "20", "--save_every", "10", "--warmup", "2", "--lr", "1e-3"]
 
+
+
+def _load_unmapped(path):
+    """Read a checkpoint into memory without mmap. On NFS (/projectnb) a still-mapped file that gets deleted
+    leaves a .nfsXXXX placeholder, so the rmtree that simulates a crash would fail."""
+    with open(path, "rb") as f:
+        return _st_load(f.read())
 
 def _ft(hqp_root, prompt, extra=(), name=None):
     argv = ["--prompt", prompt, *FAST, "--out_root", hqp_root.out_root, *extra]
@@ -84,7 +91,7 @@ def test_smoke_fails_when_teacher_does_not_match(hqp_root):
 def test_resume_matches_uninterrupted_and_infer(hqp_root):
     assert _ft(hqp_root, "lq", name="a") == 0
     run = f"{hqp_root.runs_dir}/a"
-    final = load_file(f"{run}/ckpt/step_000020/trainable.safetensors")
+    final = _load_unmapped(f"{run}/ckpt/step_000020/trainable.safetensors")
 
     # simulate a crash after step 10: drop the last checkpoint, then resume
     shutil.rmtree(f"{run}/ckpt/step_000020")
@@ -338,7 +345,7 @@ def test_scaled_tokens_run_names_and_refusals(hqp_root):
 def test_scaled_tokens_resume_infer_and_swap(hqp_root):
     assert _ft(hqp_root, "hq_true", SCALED, name="st") == 0
     run = f"{hqp_root.runs_dir}/st"
-    final = load_file(f"{run}/ckpt/step_000020/trainable.safetensors")
+    final = _load_unmapped(f"{run}/ckpt/step_000020/trainable.safetensors")
     shutil.rmtree(f"{run}/ckpt/step_000020")
     os.remove(f"{run}/DONE")
     assert _ft(hqp_root, "hq_true", [*SCALED, "--resume", f"{run}/ckpt/step_000010"], name="st") == 0
