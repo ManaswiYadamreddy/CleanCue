@@ -43,9 +43,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--id_swap", action="store_true",
                     help="identity-prompt runs: face k gets the identity embedding of face k-1 (np.roll by 1). "
                          "Default out dir {codes}_idswap")
+    ap.add_argument("--timestep", type=int, default=osdface.T_FIXED,
+                    help="UNet timestep for the one step (trained at 399; other values are an out-of-distribution "
+                         "probe). Non-default values add _t{t} to the dataset folder")
     ap.add_argument("--amp", choices=["bf16", "none"], default=None, help="default: as in training")
     ap.add_argument("--batch_size", type=int, default=4)
-    ap.add_argument("--out_dir", default=None, help="default {run_dir}/outputs/step_{step}/{codes}/{dataset}")
+    ap.add_argument("--out_dir", default=None, help="default {run_dir}/outputs/step_{step}/{codes}/{dataset}[_t{t}]")
     ap.add_argument("--dry_run", action="store_true")
     add_path_args(ap)
     args = ap.parse_args(argv)
@@ -142,8 +145,9 @@ def main(argv=None) -> int:
         paths = finetune.prepare_dry_run(paths)
 
     dataset = "val" if args.split else args.dataset_name
+    t_suffix = "" if args.timestep == osdface.T_FIXED else f"_t{args.timestep}"
     codes_dir = args.codes + ("_swap" if args.swap_codes else "") + ("_idswap" if args.id_swap else "")
-    out_dir = assert_writable(args.out_dir or f"{args.run_dir}/outputs/step_{step}/{codes_dir}/{dataset}", paths)
+    out_dir = assert_writable(args.out_dir or f"{args.run_dir}/outputs/step_{step}/{codes_dir}/{dataset}{t_suffix}", paths)
     os.makedirs(f"{out_dir}/images", exist_ok=True)
 
     models, report = finetune.load_models(paths, device, args.dry_run)
@@ -215,14 +219,15 @@ def main(argv=None) -> int:
                                     for f in id_files[n_done:n_done + lat.shape[0]]]).to(device)
                 id_emb = finetune.id_embedding(embedder, imgs * 2 - 1)
             prompt = finetune.full_prompt(pe, None if idx is None else idx.to(device), lat.shape[0], id_tok, id_emb)
-            x0 = osdface.one_step(models.unet, lat, prompt, models.alphas_cumprod, amp_dtype=amp_dtype)
+            x0 = osdface.one_step(models.unet, lat, prompt, models.alphas_cumprod, t=args.timestep, amp_dtype=amp_dtype)
             out = osdface.vae_decode(models.vae, x0, amp_dtype=amp_dtype, clamp=True) * 0.5 + 0.5
             for name, img in zip(bnames, out.clamp(0, 1).cpu()):
                 to_pil(img).save(f"{out_dir}/images/{os.path.splitext(name)[0]}.png")
                 n_done += 1
 
     meta = {"args": vars(args), "trained_prompt": targs["prompt"], "codes": args.codes, "step": step,
-            "checkpoint": ckpt, "dataset": dataset, "n_images": n_done, "names_sha256": sha256_list(stems),
+            "checkpoint": ckpt, "dataset": dataset, "timestep": args.timestep, "n_images": n_done,
+            "names_sha256": sha256_list(stems),
             "amp": amp if amp_dtype else "none", "n_lora_modules": n_mod, "merge_report": report,
             "cache_settings": settings, "train_code_sha": cfg["code"]["_all"],
             "id_prompt": id_src, "id_swap": bool(args.id_swap),

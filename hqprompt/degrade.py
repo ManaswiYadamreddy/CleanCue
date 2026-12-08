@@ -7,6 +7,10 @@ Writes, under {out_root}/sweep/:
   levels.json                  the parameters of every level
 
 Each image uses its own RNG seed (level, id), so the sets are reproducible. Severity rises with the level.
+
+Other face sets (`--hq_dir DIR --name NAME`): the same degradation of every image in DIR, written to
+{out_root}/NAME/lq/sev{k}/{stem}.png (no hq_val / sev0 links), seed 1000*level + int(stem) for numeric stems
+(as for FFHQ ids), else 1000*level + crc32(stem).
 """
 from __future__ import annotations
 
@@ -14,6 +18,7 @@ import argparse
 import io
 import os
 import sys
+import zlib
 
 import numpy as np
 from PIL import Image, ImageFilter
@@ -53,12 +58,50 @@ def _link(src: str, dst: str) -> None:
     os.symlink(src, dst)
 
 
+def stem_seed(stem: str, level: int) -> int:
+    return 1000 * level + (int(stem) if stem.isdigit() else zlib.crc32(stem.encode()))
+
+
+def degrade_dir(hq_dir: str, root: str, levels: list[int], paths) -> int:
+    """Degrade every image of hq_dir at each level into {root}/lq/sev{k}/{stem}.png (skips existing files)."""
+    files = data.list_images(hq_dir)
+    if not files:
+        raise FileNotFoundError(f"no images in {hq_dir}")
+    for k in levels:
+        p = LEVELS[k]
+        d = assert_writable(f"{root}/lq/sev{k}", paths)
+        os.makedirs(d, exist_ok=True)
+        for f in files:
+            stem = os.path.splitext(f)[0]
+            out = f"{d}/{stem}.png"
+            if os.path.isfile(out):
+                continue
+            img = degrade(Image.open(os.path.join(hq_dir, f)), p, seed=stem_seed(stem, k))
+            tmp = out + ".tmp.png"
+            img.save(tmp)
+            os.replace(tmp, out)
+        print(f"sev{k}: {len(files)} images {p}", flush=True)
+    atomic_write_json(f"{root}/levels.json", {"levels": {str(k): LEVELS[k] for k in levels}, "hq_dir": hq_dir,
+                                              "order": "blur -> bicubic down -> noise -> JPEG -> bicubic up",
+                                              "seed": "1000*level + int(stem) (crc32(stem) if not numeric)",
+                                              "n": len(files)}, paths)
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--levels", type=int, nargs="+", default=sorted(LEVELS))
+    ap.add_argument("--hq_dir", default=None, help="degrade this folder instead of the FFHQ val split (needs --name)")
+    ap.add_argument("--name", default=None, help="output folder {out_root}/NAME for --hq_dir")
     add_path_args(ap)
     args = ap.parse_args(argv)
     paths = paths_from_args(args)
+    if args.hq_dir or args.name:
+        if not (args.hq_dir and args.name):
+            ap.error("--hq_dir and --name go together")
+        if args.name == "sweep":
+            ap.error("--name sweep is the FFHQ val sweep; pick another name")
+        return degrade_dir(args.hq_dir, assert_writable(f"{paths.out_root}/{args.name}", paths), args.levels, paths)
     root = assert_writable(f"{paths.out_root}/sweep", paths)
     ids = [int(i) for i in data.split_ids(data.load_splits(paths.splits_json), "val")]
 
