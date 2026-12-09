@@ -283,3 +283,321 @@ def test_web_app(tiny):
         r = c.post("/api/restore", files={"file": ("f.png", png(photo), "image/png")}, data={"align": "true"})
         assert r.status_code == 422
     A.state.clear()
+
+
+def test_limits_per_visitor_and_per_day():
+    from deploy.server.app import Limits
+    lim = Limits(per_min=2, per_day=3)
+    assert lim.check("a") is None and lim.check("a") is None
+    assert "per minute" in lim.check("a")          # third request from the same visitor within a minute
+    assert lim.check("b") is None                  # another visitor is fine ...
+    assert "daily limit" in lim.check("c")         # ... until the day's total is used up
+
+
+def test_web_app_while_loading_and_rate_limited(tiny, monkeypatch):
+    import threading
+    from fastapi.testclient import TestClient
+    from deploy.server import app as A
+    gate = threading.Event()
+
+    def slow_build():
+        gate.wait(10)
+        return _restorer(tiny)
+    monkeypatch.setattr(A, "build_restorer", slow_build)
+    monkeypatch.setattr(A, "RATE_PER_MIN", 1)
+    A.state.clear()
+    b = io.BytesIO()
+    _face(9).save(b, format="PNG")
+    with TestClient(A.app) as c:
+        assert c.get("/").status_code == 200                       # the page is served at once
+        assert c.get("/health").json()["status"] == "loading"
+        r = c.post("/api/restore", files={"file": ("f.png", b.getvalue(), "image/png")}, data={"align": "false"})
+        assert r.status_code == 503
+        gate.set()
+        for _ in range(100):
+            if c.get("/health").status_code == 200:
+                break
+            import time
+            time.sleep(0.1)
+        assert c.get("/health").json()["status"] == "ok"
+        ok = c.post("/api/restore", files={"file": ("f.png", b.getvalue(), "image/png")}, data={"align": "false"})
+        assert ok.status_code == 200, ok.text
+        again = c.post("/api/restore", files={"file": ("f.png", b.getvalue(), "image/png")}, data={"align": "false"})
+        assert again.status_code == 429
+    A.state.clear()
+
+
+def test_loadtest_token_bypasses_only_rate_limits(tiny, monkeypatch):
+    import asyncio
+    from fastapi.testclient import TestClient
+    from deploy.server import app as A
+    monkeypatch.setattr(A, "RATE_PER_MIN", 1)
+    monkeypatch.setattr(A, "DAILY_LIMIT", 2)
+    b = io.BytesIO()
+    _face(10).save(b, format="PNG")
+    data = b.getvalue()
+
+    def post(c, token=None):
+        h = {"X-Loadtest-Token": token} if token is not None else {}
+        return c.post("/api/restore.png", files={"file": ("f.png", data, "image/png")}, data={"align": "false"},
+                      headers=h).status_code
+
+    # no token configured on the server: the header is ignored, limits apply as before
+    monkeypatch.delenv("LOADTEST_TOKEN", raising=False)
+    A.state.clear()
+    A.state["restorer"] = _restorer(tiny)
+    with TestClient(A.app) as c:
+        assert post(c, "anything") == 200
+        assert post(c, "anything") == 429
+        assert post(c, "") == 429
+    # token configured: a wrong or missing token is limited, the right one is not (per minute and per day)
+    monkeypatch.setenv("LOADTEST_TOKEN", "s3cret-token")
+    A.state.clear()
+    A.state["restorer"] = _restorer(tiny)
+    with TestClient(A.app) as c:
+        assert post(c) == 200
+        assert post(c) == 429
+        assert post(c, "wrong") == 429
+        assert post(c, "s3cret-token-x") == 429
+        for _ in range(4):                                  # beyond 1/min and 2/day
+            assert post(c, "s3cret-token") == 200
+        # the queue limit still applies with the token
+        A.state["slots"] = asyncio.Semaphore(0)             # locked() -> True: queue full
+        assert post(c, "s3cret-token") == 503
+        A.state["slots"] = asyncio.Semaphore(A.MAX_WAITING + 1)
+        # and so does the upload size limit
+        monkeypatch.setattr(A, "MAX_UPLOAD_MB", len(data) / 2e6)
+        assert post(c, "s3cret-token") == 413
+    A.state.clear()
+
+
+def test_page_server_points_at_gpu_api_and_api_allows_it(tiny):
+    from fastapi.testclient import TestClient
+    from deploy.server import app as A
+    from deploy.server.page import make_app
+    html = TestClient(make_app("https://gpu.example/")).get("/").text
+    assert 'const API = "https://gpu.example";' in html and "__API_BASE__" not in html
+    A.state.clear()
+    A.state["restorer"] = _restorer(tiny)
+    with TestClient(A.app) as c:
+        assert 'const API = "";' in c.get("/").text          # the GPU app serving the page itself
+        r = c.get("/health", headers={"Origin": "https://page.example"})
+        assert r.headers.get("access-control-allow-origin") in ("*", "https://page.example")
+        pre = c.options("/api/restore", headers={"Origin": "https://page.example",
+                                                 "Access-Control-Request-Method": "POST"})
+        assert pre.status_code == 200
+    A.state.clear()
+
+
+# --------------------------------------------------------------------------- ONNX / TensorRT (CPU parts only)
+def test_onnx_exports_match_pytorch(tiny, tmp_path, monkeypatch):
+    """Tiny UNet/VAE export -> ONNX Runtime (CPU) output equals PyTorch; the merged faithful UNet equals the
+    adapter UNet. The tiny UNet takes the same input shapes as the real one (64x64 latent, 1024-d tokens)."""
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    from deploy.trt import export_onnx as X
+    r = _restorer(tiny)
+    root = str(tmp_path / "onnx")
+    infos = {n: X.export_one(m, n, root, r.device) for n, m in (
+        ("vae_enc", X.VAEEncWrap(r.vae).eval()), ("vae_dec", X.VAEDecWrap(r.vae).eval()))}
+    merged, n = X.merged_faithful_unet(r.unet)
+    assert n > 0
+    feeds = X._inputs("unet_faithful", r.device, seed=3)
+    with torch.no_grad():
+        r.unet.enable_adapters()
+        a = r.unet(*feeds.values(), return_dict=False)[0]
+        b = merged(*feeds.values(), return_dict=False)[0]
+    assert torch.allclose(a, b, atol=1e-5, rtol=1e-4)
+    infos["unet_faithful"] = X.export_one(X.UNetWrap(merged), "unet_faithful", root, r.device)
+    for name, info in infos.items():
+        assert info["passed"] and info["ort_cpu_max_rel_diff"] < 1e-4, (name, info)
+        assert os.path.isfile(os.path.join(root, info["onnx"]))
+    # the VAE encoder export gives exactly the moments AutoencoderKL.encode uses
+    from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
+    x = torch.rand(1, 3, 512, 512) * 2 - 1
+    with torch.no_grad():
+        want = r.vae.encode(x).latent_dist.mean
+        got = DiagonalGaussianDistribution(X.VAEEncWrap(r.vae)(x)).mean
+    assert torch.equal(want, got)
+
+
+def test_backend_selection_without_gpu(tiny):
+    r = _restorer(tiny)
+    assert r.backends == {"faithful": "pytorch", "realistic": "pytorch"}
+    from deploy.server.pipeline import Restorer
+    auto = Restorer(tiny["bundle"], device="cpu", musiq_fn=lambda x: 0.0, detect_fn=lambda a: None,
+                    backend="auto", engine_root="/nonexistent")
+    assert auto.backends == {"faithful": "pytorch", "realistic": "pytorch"}   # auto falls back quietly
+    with pytest.raises(Exception):
+        Restorer(tiny["bundle"], device="cpu", backend="tensorrt", engine_root="/nonexistent")
+    with pytest.raises(ValueError):
+        Restorer(tiny["bundle"], device="cpu", backend="nope")
+
+
+def test_example_images_are_served():
+    from fastapi.testclient import TestClient
+    from deploy.server.page import make_app
+    c = TestClient(make_app("https://gpu.example"))
+    html = c.get("/").text
+    import re
+    block = re.search(r"const EXAMPLES = (\[.*?\]);", html, re.S).group(1)
+    ids = [f"{i}_l{lv}" for i, lv in re.findall(r'\["(\d+)", (\d)\]', block)]
+    assert len(ids) == 10 and len({i.split("_")[0] for i in ids}) == 10
+    for i in ids:
+        for suffix in ("", "_thumb"):
+            r = c.get(f"/examples/ffhq_{i}{suffix}.jpg")
+            assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg", (i, suffix)
+    big = Image.open(io.BytesIO(c.get(f"/examples/ffhq_{ids[0]}.jpg").content))
+    assert big.size == (512, 512)
+
+
+# --------------------------------------------------------------------------- fast (fp16) TensorRT profile
+def test_trt_profiles_and_auto_selection():
+    from deploy.trt import (ENGINES, FAST_GATE_DB, MODE_ENGINES, PRECISION, PROFILES, STATUS_FILES,
+                            profile_engines, profiles_using, select_profiles)
+    assert PROFILES["exact"] is MODE_ENGINES                      # exact profile = the evaluated precisions
+    assert PRECISION == {"exact": {"faithful": "bf16", "realistic": "fp32"},
+                         "fast": {"faithful": "fp16", "realistic": "fp16"}}
+    assert all(ENGINES[e][1] == "fp16" for e in profile_engines("fast"))
+    assert not set(profile_engines("fast")) & set(profile_engines("exact"))
+    assert STATUS_FILES == {"exact": "status.json", "fast": "status_fast.json"}
+    assert FAST_GATE_DB == 35.0
+    assert profiles_using(["unet_faithful_fp16"]) == ["fast"]
+    assert profiles_using(["vae_enc_fp32"]) == ["exact"]
+    modes = ("faithful", "realistic")
+    ok = {"passed": True}
+    assert select_profiles({}, modes) == {}
+    assert select_profiles({"exact": {"faithful": ok, "realistic": ok}}, modes) == {"faithful": "exact",
+                                                                                    "realistic": "exact"}
+    both = {"exact": {"faithful": ok, "realistic": ok}, "fast": {"faithful": ok, "realistic": {"passed": False}}}
+    assert select_profiles(both, modes) == {"faithful": "fast", "realistic": "exact"}
+    assert select_profiles(both, modes, order=("exact",)) == {"faithful": "exact", "realistic": "exact"}
+    assert select_profiles({"fast": {"faithful": ok}}, modes) == {"faithful": "fast"}
+    assert select_profiles({"fast": {"faithful": {"passed": "yes"}}}, modes) == {}     # only a real True counts
+
+
+def test_engine_folder_guard_merge_and_status(tmp_path):
+    from deploy.trt import engines as E
+    d = tmp_path / "sm89_trt10.3.0"
+    d.mkdir()
+    assert E.guard_build_dir(str(d), "NVIDIA L4") is None                  # empty folder: fine
+    old = {"gpu_tag": "sm89_trt10.3.0", "gpu": "NVIDIA L4",
+           "engines": {"vae_enc_fp32": {"precision": "fp32"}, "unet_faithful_bf16": {"precision": "bf16"}}}
+    (d / "build.json").write_text(json.dumps(old))
+    assert E.guard_build_dir(str(d), "NVIDIA L4") == old
+    with pytest.raises(RuntimeError, match="Refusing"):
+        E.guard_build_dir(str(d), "NVIDIA A10")                             # A10 must never touch an A10G/L4 folder
+    rec = E.merge_build_record(old, "sm89_trt10.3.0", "NVIDIA L4", {"unet_faithful_fp16": {"precision": "fp16"}})
+    assert rec["gpu"] == "NVIDIA L4" and set(rec["engines"]) == {"vae_enc_fp32", "unet_faithful_bf16",
+                                                                   "unet_faithful_fp16"}
+    assert set(old["engines"]) == {"vae_enc_fp32", "unet_faithful_bf16"}  # input not modified
+    # status files: per profile; rebuilding fp16 engines drops only the fast status
+    root = str(tmp_path)
+    E.write_status(root, {"faithful": {"passed": True}}, "exact", tag=d.name)
+    E.write_status(root, {"faithful": {"passed": True}}, "fast", tag=d.name)
+    assert (d / "status.json").exists() and (d / "status_fast.json").exists()
+    assert E.read_status(root, "fast", tag=d.name) == {"faithful": {"passed": True}}
+    assert E.drop_stale_status(str(d), ["vae_dec_fp16", "unet_official_fp16"]) == ["status_fast.json"]
+    assert (d / "status.json").exists() and not (d / "status_fast.json").exists()
+    assert E.read_status(root, "fast", tag=d.name) == {}
+    assert E.drop_stale_status(str(d), ["vae_dec_bf16"]) == ["status.json"]
+
+
+def test_restorer_profile_args_and_precision_labels(tiny):
+    from deploy.server.pipeline import Restorer
+    r = _restorer(tiny)
+    assert r.trt_profiles == {} and r.precisions == {"faithful": "fp32", "realistic": "fp32"}   # CPU: no bf16
+    res = r.restore(_face(2), "faithful", align=False)
+    assert res.info["precision"] == "fp32" and res.info["trt_profile"] is None and res.info["finite"] is True
+    with pytest.raises(ValueError):
+        Restorer(tiny["bundle"], device="cpu", backend="auto", engine_root="/x", trt_profile="turbo")
+    auto = Restorer(tiny["bundle"], device="cpu", musiq_fn=lambda x: 0.0, detect_fn=lambda a: None,
+                    backend="auto", engine_root="/nonexistent", trt_profile="fast")
+    assert auto.backends == {"faithful": "pytorch", "realistic": "pytorch"} and auto.trt_profiles == {}
+
+
+def test_fast_gate_threshold_and_profile_needs_tensorrt():
+    from deploy.server import check_reference as C
+    assert C.gate_threshold("exact", 30.0) == 30.0                       # the deploy check is unchanged
+    assert C.gate_threshold("fast", 30.0) == 35.0                        # fast gate: never below 35 dB
+    assert C.gate_threshold("fast", 20.0) == 35.0
+    assert C.gate_threshold("fast", 40.0) == 40.0
+    with pytest.raises(SystemExit):
+        C.main(["--bundle", "/nonexistent", "--profile", "fast"])        # fast only exists on TensorRT
+
+
+def test_compare_profiles_summary():
+    from deploy.server import compare_profiles as CP
+    paths = CP.example_paths()
+    assert len(paths) == 10 and not any("_thumb" in p for p in paths)
+    img = np.asarray(_face(1))
+    noisy = np.clip(img.astype(int) + 1, 0, 255).astype(np.uint8)
+    a = {"faithful": {"x": (img, 399, True)}, "realistic": {"x": (img, 299, True)}}
+    b = {"faithful": {"x": (noisy, 399, True)}, "realistic": {"x": (img, 299, True)}}
+    s = CP.summarize(a, b)
+    assert 45 < s["faithful"]["min_psnr_db"] < 50 and not s["faithful"]["broken"]
+    assert s["realistic"]["min_psnr_db"] == float("inf") and s["realistic"]["same_timestep"]
+    json.loads(json.dumps(s))                                            # plain Python types only (saved to /vol)
+    bad = {"faithful": {"x": (255 - img, 399, True)}, "realistic": {"x": (img, 399, False)}}
+    s = CP.summarize(a, bad)
+    assert s["faithful"]["broken"]                                       # < 25 dB
+    assert s["realistic"]["broken"] and not s["realistic"]["same_timestep"]   # NaN/Inf
+
+
+def test_benchmark_stage_breakdown(tiny):
+    from collections import defaultdict
+    from deploy.server import benchmark as BM
+    r = _restorer(tiny)
+    want = r.restore(_face(3), "realistic", align=False).face_out
+    acc = defaultdict(float)
+    BM.attach_stage_timers(r, acc)
+    for mode in ("faithful", "realistic"):
+        out = BM.breakdown(r, acc, [_face(3)], mode, 2, align=False)
+        stages = {"codes", "prompt", "vae_enc", "unet", "vae_dec"} | ({"musiq"} if mode == "realistic" else set())
+        assert {k[:-4] for k in out} == stages | {"model_ms"}, out
+    assert np.array_equal(np.asarray(r.restore(_face(3), "realistic", align=False).face_out), np.asarray(want))
+
+
+def test_loadtest_summary_math():
+    import numpy as np
+    from deploy.loadtest import percentile, summarize
+    xs = [5.0, 1.0, 3.0, 2.0, 4.0, 10.0, 7.0]
+    for q in (0, 50, 95, 99, 100):
+        assert abs(percentile(xs, q) - float(np.percentile(xs, q))) < 1e-9
+    assert percentile([], 50) is None and percentile([4.0], 99) == 4.0
+    # 4 requests, 3 ok, sent at 0/0/1/1 s; the last one finishes at 1 + 0.5 = 1.5 s -> 3 ok / 1.5 s = 2 img/s
+    rows = [{"status": 200, "t_send_s": 0.0, "latency_ms": 400, "server_total_ms": 300},
+            {"status": 200, "t_send_s": 0.0, "latency_ms": 800, "server_total_ms": "350"},
+            {"status": 503, "t_send_s": 1.0, "latency_ms": 100, "server_total_ms": ""},
+            {"status": 200, "t_send_s": 1.0, "latency_ms": 500, "server_total_ms": 320}]
+    s = summarize(rows)
+    assert s["n"] == 4 and s["n_ok"] == 3 and s["n_503"] == 1 and s["n_429"] == 0 and s["n_error"] == 1
+    assert s["latency_ms"]["p50"] == 500.0 and s["server_total_ms"]["p50"] == 320.0
+    assert s["wall_s"] == 1.5 and s["throughput_img_s"] == 2.0
+    assert s["overhead_ms"]["p50"] == 180.0          # 100, 450, 180 -> median 180
+
+
+def test_restores_run_on_one_gpu_thread(tiny):
+    """Every restore runs on the single GPU thread (per-thread CUDA setup made the first request on each new
+    pool thread ~2x slower on the live server)."""
+    import threading
+    from fastapi.testclient import TestClient
+    from deploy.server import app as A
+    A.state.clear()
+    r = _restorer(tiny)
+    names, real = [], r.restore
+
+    def spy(*a, **k):
+        names.append(threading.current_thread().name)
+        return real(*a, **k)
+
+    r.restore = spy
+    A.state["restorer"] = r
+    b = io.BytesIO()
+    Image.new("RGB", (64, 64), (120, 100, 90)).save(b, format="PNG")
+    with TestClient(A.app) as c:
+        for _ in range(3):
+            assert c.post("/api/restore.png", files={"file": ("f.png", b.getvalue(), "image/png")},
+                          data={"align": "false"}, headers={"X-Forwarded-For": f"10.0.0.{len(names)}"}
+                          ).status_code in (200, 429)
+    assert names and len(set(names)) == 1 and names[0].startswith("gpu"), names

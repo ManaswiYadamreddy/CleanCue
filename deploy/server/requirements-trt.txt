@@ -1,0 +1,4 @@
+# ONNX export + TensorRT engines (deploy/trt). Installed on top of requirements.txt.
+onnx==1.16.2
+onnxruntime==1.19.2            # CPU build: used only to check each ONNX export against PyTorch
+tensorrt==10.3.0               # bf16 support on Ampere/Ada; CUDA 12 wheels

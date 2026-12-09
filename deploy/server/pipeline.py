@@ -72,9 +72,14 @@ def _split(tensors: dict, prefix: str) -> dict:
 
 class Restorer:
     def __init__(self, bundle_dir: str, device: str | None = None, musiq_fn=None, detect_fn=None,
-                 verify_hashes: bool = False):
+                 verify_hashes: bool = False, backend: str = "pytorch", engine_root: str | None = None,
+                 trt_modes=None, trt_profile: str | None = None):
         """musiq_fn(img01 (1,3,H,W) on device) -> float and detect_fn(uint8 HxWx3) -> landmarks are built from the
-        bundle when not given (tests pass stubs). verify_hashes re-hashes every file (~1 min for 4 GB)."""
+        bundle when not given (tests pass stubs). verify_hashes re-hashes every file (~1 min for 4 GB).
+        backend: pytorch | tensorrt (all trt_modes, default both, on TensorRT; fails if engines are missing) |
+        auto (TensorRT only for modes whose reference check passed on this GPU type, see deploy/trt/__init__.py).
+        trt_profile: exact | fast | None. tensorrt: None = exact. auto: None = per mode fast if its gate passed, else
+        exact if its check passed, else PyTorch; a named profile = only that profile's status is considered."""
         from diffusers import AutoencoderKL, DDIMScheduler, UNet2DConditionModel
         from peft import LoraConfig
         from peft.utils import get_peft_model_state_dict, set_peft_model_state_dict
@@ -137,8 +142,57 @@ class Restorer:
         self._musiq_fn, self._detect_fn = musiq_fn, detect_fn
         self._lock = threading.Lock()
         self._to_pil = ToPILImage()
+        self.trt_profiles = {}                # mode -> TensorRT profile (exact | fast), only for modes on TensorRT
+        self.trt = self._load_engines(backend, engine_root, trt_modes, trt_profile)
+        self.backends = {m: ("tensorrt" if m in self.trt else "pytorch") for m in B.MODES}
+        self.precisions = {m: self._precision(m) for m in B.MODES}
         self.load_seconds = round(time.time() - t0, 1)
-        log.info("bundle loaded in %.1f s on %s", self.load_seconds, self.device)
+        log.info("bundle loaded in %.1f s on %s; backends %s", self.load_seconds, self.device, self.backends)
+
+    def _precision(self, mode: str) -> str:
+        """Precision label of the mode's UNet as it runs here (fp32 | bf16 | fp16)."""
+        if mode in self.trt_profiles:
+            from deploy.trt import PRECISION
+            return PRECISION[self.trt_profiles[mode]][mode]
+        if mode == "faithful":
+            return "bf16" if self.amp_faithful else "fp32"
+        return "fp32"
+
+    def _load_engines(self, backend: str, engine_root: str | None, trt_modes, trt_profile: str | None) -> dict:
+        if backend == "pytorch":
+            return {}
+        if backend not in ("tensorrt", "auto"):
+            raise ValueError(f"backend must be pytorch, tensorrt or auto, got {backend!r}")
+        from deploy.trt import PROFILES
+        if trt_profile is not None and trt_profile not in PROFILES:
+            raise ValueError(f"trt_profile must be one of {list(PROFILES)} or None, got {trt_profile!r}")
+        try:
+            from deploy.trt import gpu_tag, select_profiles
+            from deploy.trt.engines import TRTModule, check_same_gpu, read_status
+            if self.device.type != "cuda" or not engine_root:
+                raise RuntimeError("TensorRT needs a CUDA device and an engine folder")
+            check_same_gpu(engine_root, self.device)
+            if backend == "tensorrt":
+                chosen = {m: trt_profile or "exact" for m in (trt_modes or B.MODES)}
+            else:
+                order = (trt_profile,) if trt_profile else None
+                status = {p: read_status(engine_root, p) for p in (order or PROFILES)}
+                chosen = select_profiles(status, B.MODES, **({"order": order} if order else {}))
+            cache, out = {}, {}
+            for m, prof in chosen.items():
+                out[m] = {}
+                for comp, eng in PROFILES[prof][m].items():
+                    if eng not in cache:
+                        cache[eng] = TRTModule(os.path.join(engine_root, gpu_tag(), f"{eng}.plan"), self.device)
+                    out[m][comp] = cache[eng]
+            self.trt_profiles = dict(chosen)
+            return out
+        except Exception:
+            if backend == "tensorrt":
+                raise
+            log.exception("TensorRT not used (backend=auto)")
+            self.trt_profiles = {}
+            return {}
 
     # ------------------------------------------------------------------ lazy helpers (real weights from the bundle)
     def musiq(self, img01: torch.Tensor) -> float:
@@ -164,16 +218,41 @@ class Restorer:
     def _codes(self, lq01: torch.Tensor):
         return nearest_codes(self.vq.encode_features(prepare_input(lq01, LQ_INPUT_MODE)), self.vq.codebook)
 
+    # The three model calls, on PyTorch (exactly hqprompt.osdface) or on this mode's TensorRT engines.
+    def _encode(self, mode: str, x_pm1, latent: str, generator=None):
+        e = self.trt.get(mode)
+        if e is None:
+            return osdface.vae_encode(self.vae, x_pm1, latent, generator=generator)
+        from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
+        dist = DiagonalGaussianDistribution(e["vae_enc"](image=x_pm1)["moments"].float())
+        lat = dist.mean if latent == "mean" else dist.sample(generator)
+        return lat.float() * self.vae.config.scaling_factor
+
+    def _step(self, mode: str, lat, prompt, t: int, amp_dtype):
+        e = self.trt.get(mode)
+        if e is None:
+            return osdface.one_step(self.unet, lat, prompt, self.alphas, t=t, amp_dtype=amp_dtype)
+        ts = torch.full((lat.shape[0],), t, device=lat.device, dtype=torch.long)
+        eps = e["unet"](sample=lat, timestep=ts, encoder_hidden_states=prompt)["eps"]
+        return osdface.get_x0_from_noise(lat, eps.float(), self.alphas, t)
+
+    def _decode(self, mode: str, x0, amp_dtype):
+        e = self.trt.get(mode)
+        if e is None:
+            return osdface.vae_decode(self.vae, x0, amp_dtype=amp_dtype, clamp=True)
+        return e["vae_dec"](latent=x0 / self.vae.config.scaling_factor)["image"].float().clamp(-1, 1)
+
     @torch.no_grad()
     def run_faithful(self, lq01: torch.Tensor) -> tuple[torch.Tensor, dict]:
         t = int(self.fcfg["timestep"])
-        lat = osdface.vae_encode(self.vae, lq01 * 2 - 1, "mean")
+        lat = self._encode("faithful", lq01 * 2 - 1, "mean")
         idx = self._codes(lq01)[0]
         prompt = self.pe_faithful(idx)
         self.unet.enable_adapters()
-        x0 = osdface.one_step(self.unet, lat, prompt, self.alphas, t=t, amp_dtype=self.amp_faithful)
-        out = osdface.vae_decode(self.vae, x0, amp_dtype=self.amp_faithful, clamp=True) * 0.5 + 0.5
-        return out, {"timestep": t, "dtype": "bf16" if self.amp_faithful else "fp32"}
+        x0 = self._step("faithful", lat, prompt, t, self.amp_faithful)
+        out = self._decode("faithful", x0, self.amp_faithful) * 0.5 + 0.5
+        return out, {"timestep": t, "dtype": self.precisions["faithful"], "precision": self.precisions["faithful"],
+                     "backend": self.backends["faithful"], "trt_profile": self.trt_profiles.get("faithful")}
 
     @torch.no_grad()
     def run_realistic(self, lq01: torch.Tensor, timestep: int | None = None, seed: int | None = None):
@@ -186,14 +265,15 @@ class Restorer:
         prompt = self.pe_official(official_prompt_indices(idx, dmin))
         seed = int(self.rcfg["seed"] if seed is None else seed)
         gen = torch.Generator(self.device).manual_seed(seed)
-        lat = osdface.vae_encode(self.vae, lq01 * 2 - 1, self.rcfg["vae_latent"], generator=gen)
+        lat = self._encode("realistic", lq01 * 2 - 1, self.rcfg["vae_latent"], generator=gen)
         self.unet.disable_adapters()
         try:
-            x0 = osdface.one_step(self.unet, lat, prompt, self.alphas, t=int(timestep), amp_dtype=None)
-            out = osdface.vae_decode(self.vae, x0, amp_dtype=None, clamp=True) * 0.5 + 0.5
+            x0 = self._step("realistic", lat, prompt, int(timestep), None)
+            out = self._decode("realistic", x0, None) * 0.5 + 0.5
         finally:
             self.unet.enable_adapters()
-        info.update({"dtype": "fp32", "seed": seed})
+        info.update({"dtype": self.precisions["realistic"], "precision": self.precisions["realistic"], "seed": seed,
+                     "backend": self.backends["realistic"], "trt_profile": self.trt_profiles.get("realistic")})
         return out, info
 
     # ------------------------------------------------------------------ public entry point
@@ -220,8 +300,10 @@ class Restorer:
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
             times["model_ms"] = round((time.time() - t1) * 1000, 1)
+            info["finite"] = bool(torch.isfinite(out).all())        # NaN/Inf would be hidden by the uint8 image
             face_out = self._to_pil(out[0].clamp(0, 1).cpu())     # same conversion as the evaluation
             photo_out = faces.paste_back(photo, face_out, quad) if align else None
             times["total_ms"] = round((time.time() - t0) * 1000, 1)
         face_in = self._to_pil(lq01[0].cpu())
-        return Result(face_in, face_out, photo_out, {"mode": mode, "align": align, **info, **times})
+        gpu = torch.cuda.get_device_name(self.device) if self.device.type == "cuda" else None
+        return Result(face_in, face_out, photo_out, {"mode": mode, "align": align, "gpu": gpu, **info, **times})

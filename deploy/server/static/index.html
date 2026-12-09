@@ -4,96 +4,298 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Faithful face restoration</title>
+<meta name="description" content="One-step diffusion face restoration (OSDFace) fine-tuned with a 3D face-shape loss. Try it on your own photo.">
 <style>
-  :root { --fg:#1d1d1f; --muted:#5f6368; --line:#e2e2e6; --accent:#2457c5; --bg:#fafafa; --warn:#8a4b00; }
+  :root {
+    --paper: #ffffff; --card: #ffffff; --ink: #1a1d21; --muted: #5f6670; --line: #dde1e6;
+    --accent: #1f4e79; --accent-ink: #fff; --sel: #e6edf4; --err: #a1291f; --warn-bg: #fdf6e3;
+    --sans: Arial, Helvetica, sans-serif;
+  }
   * { box-sizing: border-box; }
-  body { margin:0; font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--fg); background:var(--bg); }
-  main { max-width:1040px; margin:0 auto; padding:32px 20px 64px; }
-  h1 { font-size:28px; margin:0 0 4px; }
-  .sub { color:var(--muted); margin:0 0 24px; }
-  form { background:#fff; border:1px solid var(--line); border-radius:12px; padding:20px; display:grid; gap:16px; }
-  fieldset { border:0; padding:0; margin:0; display:grid; gap:8px; }
-  legend { font-weight:600; margin-bottom:6px; }
-  label.opt { display:flex; gap:10px; align-items:flex-start; cursor:pointer; }
-  label.opt small { display:block; color:var(--muted); }
-  button { justify-self:start; background:var(--accent); color:#fff; border:0; border-radius:8px; padding:10px 18px; font-size:16px; cursor:pointer; }
-  button:disabled { opacity:.6; cursor:wait; }
-  #status { min-height:24px; color:var(--muted); }
-  #status.err { color:#b3261e; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:16px; margin-top:24px; }
-  figure { margin:0; background:#fff; border:1px solid var(--line); border-radius:12px; padding:12px; }
-  figure img { width:100%; height:auto; display:block; border-radius:6px; }
-  figcaption { font-weight:600; margin-bottom:8px; }
-  .note { margin-top:28px; padding:14px 16px; border-left:4px solid var(--warn); background:#fff7ec; color:#4a3000; border-radius:6px; }
-  .info { color:var(--muted); font-size:14px; margin-top:8px; }
-  a.dl { font-size:14px; }
+  [hidden] { display: none !important; }
+  html { background: var(--paper); }
+  body { margin: 0; color: var(--ink); font: 16px/1.55 var(--sans); }
+  a { color: var(--accent); }
+  main { max-width: 1120px; margin: 0 auto; padding: 40px 24px 72px; }
+
+  header { border-bottom: 1px solid var(--line); padding-bottom: 22px; margin-bottom: 28px; }
+  .kicker { font-size: 13px; color: var(--muted); margin: 0 0 8px; }
+  h1 { font-weight: 700; font-size: clamp(26px, 3.4vw, 34px); line-height: 1.15; margin: 0 0 10px; text-wrap: balance; }
+  .lede { max-width: 680px; margin: 0; color: #33383f; }
+
+  .layout { display: grid; grid-template-columns: minmax(300px, 400px) minmax(0, 1fr); gap: 32px; align-items: start; }
+  .layout > * { min-width: 0; }
+  @media (max-width: 860px) { .layout { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 480px) { main { padding: 28px 16px 56px; } .stage { padding: 12px; } }
+
+  .panel { display: grid; gap: 26px; }
+  .step h2 { font-size: 15px; font-weight: 600; margin: 0 0 10px; display: flex; gap: 10px; align-items: baseline; }
+  .step h2 .n { color: var(--accent); }
+  .hint { font-size: 13px; color: var(--muted); margin: 6px 0 0; }
+
+  .examples { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; padding: 4px; }
+  .examples button { position: relative; padding: 0; border: 0; border-radius: 4px; background: none; cursor: pointer; line-height: 0; transition: opacity .15s; }
+  .examples img { width: 100%; height: auto; aspect-ratio: 1; object-fit: cover; border-radius: 4px; }
+  .examples button:hover { opacity: 1; }
+  .examples.has-sel button { opacity: .45; }
+  .examples.has-sel button:hover { opacity: .8; }
+  .examples .lv { position: absolute; left: 4px; bottom: 4px; padding: 0 5px; border-radius: 3px; background: rgba(26,29,33,.75);
+    color: #fff; font: 700 11px/17px Arial, sans-serif; }
+  .examples button[aria-pressed="true"] { opacity: 1 !important; box-shadow: 0 0 0 3px #fff, 0 0 0 6px var(--accent); }
+  .examples button[aria-pressed="true"]::after { content: "\2713"; position: absolute; right: -6px; top: -6px; width: 22px; height: 22px;
+    border-radius: 50%; background: var(--accent); color: #fff; font: 700 13px/22px Arial, sans-serif; text-align: center; box-shadow: 0 0 0 2px #fff; }
+  .examples button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .drop { position: relative; display: block; border: 1.5px dashed #b3bac4; border-radius: 6px; padding: 16px; text-align: center; cursor: pointer; background: var(--card); color: #33383f; }
+  .drop:hover, .drop.over { border-color: var(--accent); background: var(--sel); }
+  .drop input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  .drop:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .drop small { display: block; color: var(--muted); font-size: 13px; margin-top: 2px; }
+  #chosen { font-size: 13px; color: var(--muted); margin: 8px 0 0; min-height: 20px; }
+
+  .modes { display: grid; gap: 8px; border: 0; padding: 0; margin: 0; min-width: 0; }
+  .mode { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: start; padding: 11px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); cursor: pointer; }
+  .mode:has(input:checked) { border-color: var(--accent); background: var(--sel); }
+  .mode input { margin-top: 4px; accent-color: var(--accent); }
+  .mode b { font-weight: 600; }
+  .mode span span { display: block; font-size: 13px; color: var(--muted); }
+  .check { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+  .check input { margin-top: 4px; accent-color: var(--accent); }
+  .check small { display: block; color: var(--muted); font-size: 13px; }
+
+  .go { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border: 0; border-radius: 6px; padding: 11px 22px; font: 600 15px var(--sans); cursor: pointer; }
+  button.primary:disabled { background: #8ea3b8; cursor: not-allowed; }
+  #status { font-size: 14px; color: var(--muted); min-height: 22px; }
+  #status.err { color: var(--err); }
+
+  .stage { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 18px; }
+  .empty { aspect-ratio: 1; max-width: 560px; margin: 0 auto; display: grid; place-items: center; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 6px; padding: 24px; }
+  .compare { position: relative; max-width: 560px; margin: 0 auto; aspect-ratio: 1; --pos: 50%; user-select: none; border-radius: 4px; overflow: hidden; background: #ddd; }
+  .compare img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .compare .before { clip-path: inset(0 calc(100% - var(--pos)) 0 0); }
+  .compare .bar { position: absolute; top: 0; bottom: 0; left: var(--pos); width: 2px; margin-left: -1px; background: #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.25); pointer-events: none; }
+  .compare .knob { position: absolute; top: 50%; left: var(--pos); width: 34px; height: 34px; margin: -17px 0 0 -17px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.35); pointer-events: none; display: grid; place-items: center; font-size: 13px; color: var(--ink); }
+  .compare .tag { position: absolute; top: 10px; padding: 2px 8px; font-size: 12px; background: rgba(26,29,33,.72); color: #fff; border-radius: 3px; pointer-events: none; }
+  .compare .tag.l { left: 10px; } .compare .tag.r { right: 10px; }
+  .compare input[type=range] { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; }
+  .compare:focus-within .bar { background: var(--accent); }
+  .meta { max-width: 560px; margin: 12px auto 0; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+  .meta a { font-weight: 600; }
+  figure.photo { max-width: 560px; margin: 22px auto 0; }
+  figure.photo img { width: 100%; border-radius: 4px; display: block; }
+  figure.photo figcaption { font-size: 13px; color: var(--muted); margin-top: 6px; display: flex; justify-content: space-between; }
+
+  section.about { margin-top: 48px; display: grid; grid-template-columns: repeat(2, 1fr); gap: 28px; border-top: 1px solid var(--line); padding-top: 26px; }
+  @media (max-width: 860px) { section.about { grid-template-columns: 1fr; } }
+  section.about h3 { font-size: 16px; font-weight: 700; margin: 0 0 6px; }
+  section.about p { margin: 0; font-size: 14.5px; color: #33383f; }
+  section.about p.small { margin-top: 8px; font-size: 13px; color: var(--muted); }
+  table.speed { border-collapse: collapse; margin-top: 8px; font-size: 14px; width: 100%; }
+  table.speed th, table.speed td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--line); }
+  table.speed th:first-child, table.speed td:first-child { text-align: left; padding-left: 0; }
+  table.speed th { font-weight: 600; color: var(--muted); font-size: 13px; }
+  .note { margin-top: 28px; background: var(--warn-bg); border-radius: 6px; padding: 12px 16px; font-size: 14px; color: #4d3d12; }
+  footer { margin-top: 28px; font-size: 13px; color: var(--muted); }
 </style>
 </head>
 <body>
 <main>
-  <h1>Faithful face restoration</h1>
-  <p class="sub">One-step diffusion face restoration (OSDFace), fine-tuned with a 3D face-shape loss to keep the person's identity.
-    Upload a blurry, low-resolution or compressed photo with a face.</p>
+  <header>
+    <p class="kicker">One-step diffusion face restoration</p>
+    <h1>Restore a damaged face photo, and keep it the same person</h1>
+    <p class="lede">OSDFace restores a blurry, pixelated or compressed face in a single diffusion step. Our version adds a 3D face-shape
+      loss during fine-tuning, so the restored face stays closer to the real person. Pick an example or upload a photo.</p>
+  </header>
 
-  <form id="f">
-    <fieldset>
-      <legend>1. Photo</legend>
-      <input type="file" id="file" name="file" accept="image/png,image/jpeg,image/webp" required>
-    </fieldset>
-    <fieldset>
-      <legend>2. Model</legend>
-      <label class="opt"><input type="radio" name="mode" value="faithful" checked>
-        <span>Faithful (our model)<small>Closer to the real person's identity; slightly less sharp-looking.</small></span></label>
-      <label class="opt"><input type="radio" name="mode" value="realistic">
-        <span>Realistic (official OSDFace + adaptive timestep)<small>The most realistic-looking output. On photos that are already good, it changes the face less.</small></span></label>
-    </fieldset>
-    <fieldset>
-      <legend>3. Options</legend>
-      <label class="opt"><input type="checkbox" id="align" checked>
-        <span>Find the face in the photo<small>Untick only if your image is already a square, centred face crop.</small></span></label>
-    </fieldset>
-    <button id="go" type="submit">Restore</button>
-    <div id="status" role="status" aria-live="polite"></div>
-  </form>
+  <div class="layout">
+    <form class="panel" id="f">
+      <div class="step">
+        <h2><span class="n">1</span> Choose a photo</h2>
+        <div class="examples" id="examples" aria-label="Example photos"></div>
+        <p class="hint">Examples: FFHQ faces with synthetic blur, downscaling, noise and JPEG damage, from light (L1) to severe (L4).</p>
+        <label class="drop" id="drop" style="margin-top:12px">
+          <input type="file" id="file" accept="image/png,image/jpeg,image/webp">
+          Upload your own photo
+          <small>or drop it here · JPG, PNG or WebP, up to 15 MB</small>
+        </label>
+        <p id="chosen" aria-live="polite"></p>
+      </div>
 
-  <div class="grid" id="out" hidden>
-    <figure><figcaption>Input (face crop)</figcaption><img id="in" alt="The face crop given to the model"></figure>
-    <figure><figcaption>Restored</figcaption><img id="res" alt="The restored face"><a class="dl" id="dlface" download="restored_face.png">Download</a></figure>
-    <figure id="photofig" hidden><figcaption>Restored, pasted back into your photo</figcaption><img id="photo" alt="Your photo with the restored face"><a class="dl" id="dlphoto" download="restored_photo.png">Download</a></figure>
+      <div class="step">
+        <h2><span class="n">2</span> Model</h2>
+        <fieldset class="modes">
+          <legend class="hint" style="margin:0 0 4px;padding:0">Both run the same one-step network; they differ in fine-tuning.</legend>
+          <label class="mode"><input type="radio" name="mode" value="faithful" checked>
+            <span><b>Faithful</b><span>Our fine-tune with the 3D face-shape loss. Closer identity, slightly less polished.</span></span></label>
+          <label class="mode"><input type="radio" name="mode" value="realistic">
+            <span><b>Realistic</b><span>Official OSDFace with a per-image timestep. Most natural-looking; changes good photos less.</span></span></label>
+        </fieldset>
+      </div>
+
+      <div class="step">
+        <h2><span class="n">3</span> Options</h2>
+        <label class="check"><input type="checkbox" id="align" checked>
+          <span>Find the face in the photo<small>Turn off only for an image that is already a square, centred face crop.</small></span></label>
+      </div>
+
+      <div class="go">
+        <button class="primary" id="go" type="submit" disabled>Restore</button>
+        <div id="status" role="status" aria-live="polite"></div>
+      </div>
+    </form>
+
+    <div class="stage" id="stage">
+      <div class="empty" id="empty">Your result appears here.<br>Drag across the image to compare before and after.</div>
+      <div id="result" hidden>
+        <div class="compare" id="cmp">
+          <img id="after" alt="Restored face">
+          <img id="before" class="before" alt="Input face as given to the model">
+          <div class="bar"></div><div class="knob" aria-hidden="true">&#x2194;</div>
+          <span class="tag l">Input</span><span class="tag r">Restored</span>
+          <input type="range" id="slider" min="0" max="100" value="50" aria-label="Compare input and restored face">
+        </div>
+        <div class="meta"><span id="info"></span><a id="dlface" download="restored_face.png">Download face</a></div>
+        <figure class="photo" id="photofig" hidden>
+          <img id="photo" alt="Your photo with the restored face put back in">
+          <figcaption><span>Restored face put back into your photo</span><a id="dlphoto" download="restored_photo.png">Download photo</a></figcaption>
+        </figure>
+      </div>
+    </div>
   </div>
-  <div class="info" id="info"></div>
 
-  <p class="note"><strong>Please note.</strong> The model invents fine detail (skin texture, hair, text) that was not in the photo.
-    Results can look like a different person, so do not use them to identify anyone.
-    Your photo is processed in memory and is not stored.</p>
+  <section class="about">
+    <div><h3>How it works</h3><p>The face is found and cropped to 512&times;512, encoded into a latent, and restored by a Stable Diffusion UNet in one step.
+      Faithful mode adds our LoRA fine-tune, trained with a loss that compares 3D face shape (D3DFR) between the output and the real face.</p></div>
+    <div><h3>What we measured</h3><p>On 500 held-out FFHQ faces the 3D loss moved restored faces 0.22&deg; closer to the real person (ArcFace angle),
+      confirmed over two training runs, at about 0.2 points lower realism (MUSIQ). Small but consistent.</p></div>
+    <div><h3>The timestep fix</h3><p>OSDFace always assumes heavy damage. Realistic mode scores the input's quality first and uses a gentler timestep
+      for good photos, which cut changes to clean faces by about 18% on two datasets, with no retraining.</p></div>
+    <div><h3>Speed</h3><p>Time per face on one NVIDIA L4 (median of 30 runs):</p>
+      <table class="speed">
+        <thead><tr><th></th><th>Faithful</th><th>Realistic</th></tr></thead>
+        <tbody>
+          <tr><td>PyTorch</td><td>374 ms</td><td>442 ms</td></tr>
+          <tr><td>TensorRT, original precision</td><td>336 ms</td><td>412 ms</td></tr>
+          <tr><td>TensorRT fp16</td><td><b>166 ms</b></td><td><b>180 ms</b></td></tr>
+        </tbody>
+      </table>
+      <p class="small">fp16 is used only because it passed a quality gate: every test face still matches the evaluated model at 35 dB PSNR or
+        more (lowest 46.4 dB). The server picks its GPU when it starts; on an A10G or A10 it falls back to slower engines, and the line under
+        your result says which one ran.</p></div>
+  </section>
+
+  <p class="note"><b>Please note.</b> The model invents detail that was not in the photo (skin texture, hair, text). A restored face can look like a
+    different person, so never use it to identify anyone. Photos are processed in memory and are not stored.</p>
+
+  <footer>Built on OSDFace (Wang et al., CVPR 2025) and Stable Diffusion 2.1. Example faces from FFHQ (NVIDIA, CC BY-NC-SA 4.0), non-commercial use.
+    The GPU server starts when someone visits and stops when idle, so the first restore can take a minute.</footer>
 </main>
 <script>
 const $ = id => document.getElementById(id);
-$("f").addEventListener("submit", async ev => {
-  ev.preventDefault();
-  const file = $("file").files[0];
+// API: the GPU app. Empty = same server (when the GPU app serves this page itself); otherwise the page server
+// fills in the GPU app's address.
+const API = "__API_BASE__";
+// [file stem, damage level 1 (light) .. 4 (heavy)]
+const EXAMPLES = [["22287", 1], ["38062", 1], ["11844", 2], ["63499", 2], ["44775", 3], ["15492", 3], ["24106", 3],
+                  ["47502", 4], ["28373", 4], ["33992", 4]];
+const LEVEL_NAME = {1: "light", 2: "moderate", 3: "heavy", 4: "severe"};
+let current = null, ready = false, pending = false;
+
+// ---- examples and upload
+const grid = $("examples");
+EXAMPLES.forEach(([id, lv], k) => {
+  const stem = `ffhq_${id}_l${lv}`;
+  const b = document.createElement("button");
+  b.type = "button"; b.setAttribute("aria-pressed", "false");
+  b.setAttribute("aria-label", `Example face ${k + 1}, ${LEVEL_NAME[lv]} damage (level ${lv} of 4)`);
+  b.innerHTML = `<img src="examples/${stem}_thumb.jpg" alt="" loading="lazy" width="160" height="160"><span class="lv">L${lv}</span>`;
+  b.addEventListener("click", async () => {
+    const r = await fetch(`examples/${stem}.jpg`);
+    current = new File([await r.blob()], `${stem}.jpg`, { type: "image/jpeg" });
+    grid.querySelectorAll("button").forEach(x => x.setAttribute("aria-pressed", String(x === b)));
+    grid.classList.add("has-sel");
+    $("align").checked = false;            // examples are already square face crops
+    $("chosen").textContent = `Example ${k + 1} selected: ${LEVEL_NAME[lv]} damage (level ${lv} of 4). It is already a face crop, so face finding is off.`;
+    run();
+  });
+  grid.appendChild(b);
+});
+function choose(file) {
   if (!file) return;
+  current = file;
+  grid.querySelectorAll("button").forEach(x => x.setAttribute("aria-pressed", "false"));
+  grid.classList.remove("has-sel");
+  $("align").checked = true;
+  $("chosen").textContent = `Selected: ${file.name}`;
+  if (ready) $("go").disabled = false;
+}
+$("file").addEventListener("change", e => choose(e.target.files[0]));
+const drop = $("drop");
+["dragenter", "dragover"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", e => choose(e.dataTransfer.files[0]));
+
+// ---- compare slider
+$("slider").addEventListener("input", e => $("cmp").style.setProperty("--pos", e.target.value + "%"));
+
+// ---- GPU warm-up: the timer runs on its own, because a /health request can hang while Modal finds a GPU.
+// Polling stops once the model is ready, so an open tab does not keep the GPU running.
+async function waitReady() {
+  const t0 = Date.now();
+  const tick = setInterval(() => {
+    if (!ready) $("status").textContent = `Starting the GPU server… ${Math.round((Date.now() - t0) / 1000)} s (usually 1–2 min)`;
+  }, 1000);
+  for (;;) {
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(), 25000);
+    try {
+      const r = await fetch(API + "/health", { signal: ctl.signal });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.status === "ok") {
+        ready = true; clearInterval(tick); $("status").textContent = "Ready.";
+        $("go").disabled = !current;
+        if (pending) run();
+        return;
+      }
+      if (j.status === "error") { clearInterval(tick); fail("The model failed to load. Please try again later."); return; }
+    } catch (e) {} finally { clearTimeout(to); }
+    if (Date.now() - t0 > 600000) { clearInterval(tick); fail("The server did not start. Please reload the page."); return; }
+    await new Promise(res => setTimeout(res, 3000));
+  }
+}
+function fail(msg) { $("status").className = "err"; $("status").textContent = msg; }
+
+// ---- restore
+async function run() {
+  if (!current) { fail("Choose an example or upload a photo first."); return; }
+  if (!ready) { pending = true; $("chosen").textContent += " It will run as soon as the server is ready."; return; }
+  pending = false;
   const fd = new FormData();
-  fd.append("file", file);
+  fd.append("file", current);
   fd.append("mode", document.querySelector("input[name=mode]:checked").value);
   fd.append("align", $("align").checked ? "true" : "false");
-  $("go").disabled = true; $("status").className = ""; $("status").textContent = "Restoring… (the first request can take a little longer)";
+  $("go").disabled = true; $("status").className = ""; $("status").textContent = "Restoring…";
   try {
-    const r = await fetch("/api/restore", { method: "POST", body: fd });
+    const r = await fetch(API + "/api/restore", { method: "POST", body: fd });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.detail || `request failed (${r.status})`);
-    $("in").src = j.face_in; $("res").src = j.face_out; $("dlface").href = j.face_out;
+    if (!r.ok) throw new Error(j.detail || `Request failed (${r.status}).`);
+    $("before").src = j.face_in; $("after").src = j.face_out; $("dlface").href = j.face_out;
     $("photofig").hidden = !j.photo_out;
     if (j.photo_out) { $("photo").src = j.photo_out; $("dlphoto").href = j.photo_out; }
-    $("out").hidden = false;
+    $("empty").hidden = true; $("result").hidden = false;
     const i = j.info;
-    $("info").textContent = `Mode: ${i.mode} · timestep ${i.timestep}` + (i.input_musiq !== undefined ? ` (input quality score ${i.input_musiq.toFixed(1)})` : "")
-      + ` · model ${Math.round(i.model_ms)} ms · total ${Math.round(i.total_ms)} ms`;
-    $("status").textContent = "";
-  } catch (e) {
-    $("status").className = "err"; $("status").textContent = e.message;
-  } finally { $("go").disabled = false; }
-});
+    $("info").textContent = `${i.mode === "faithful" ? "Faithful" : "Realistic"} · timestep ${i.timestep}`
+      + (i.input_musiq !== undefined ? ` · input quality ${i.input_musiq.toFixed(0)}/100` : "")
+      + ` · ${Math.round(i.total_ms)} ms on ${i.gpu ? "an " + i.gpu : "the GPU"}`
+      + (i.backend ? ` (${i.backend === "tensorrt" ? "TensorRT" : "PyTorch"}${i.precision ? " " + i.precision : ""})` : "");
+    $("status").textContent = "Done.";
+  } catch (e) { fail(e.message); }
+  finally { $("go").disabled = !current; }
+}
+$("f").addEventListener("submit", ev => { ev.preventDefault(); run(); });
+document.querySelectorAll("input[name=mode]").forEach(x => x.addEventListener("change", () => { if (current && ready && !$("result").hidden) run(); }));
+waitReady();
 </script>
 </body>
 </html>
