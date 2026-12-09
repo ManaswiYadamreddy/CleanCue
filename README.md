@@ -1,8 +1,8 @@
-# CleanCue: testing, fixing and shipping a one-step face restorer
+# FaceAnchor: 3D-structure-guided one-step diffusion face restoration
 
-[![tests](https://github.com/ManaswiYadamreddy/CleanCue/actions/workflows/tests.yml/badge.svg)](https://github.com/ManaswiYadamreddy/CleanCue/actions/workflows/tests.yml)
+[![tests](https://github.com/ManaswiYadamreddy/FaceAnchor/actions/workflows/tests.yml/badge.svg)](https://github.com/ManaswiYadamreddy/FaceAnchor/actions/workflows/tests.yml)
 
-CleanCue studies OSDFace (Wang et al., CVPR 2025), a model that restores a damaged face photo (blur, low
+FaceAnchor studies OSDFace (Wang et al., CVPR 2025), a model that restores a damaged face photo (blur, low
 resolution, noise, JPEG) in a single diffusion step. It started from one hypothesis carried over from an
 earlier project (CRAFT): better image codes in the model's prompt should give better restorations. That
 hypothesis failed, and the experiments explain why. Two other changes did make restored faces closer to the
@@ -12,7 +12,7 @@ now served as a public web demo on a serverless GPU.
 - **Live demo:** https://manaswiyadamreddy--face-restore.us-east.modal.run (public, no login; the GPU starts
   on the first visit, which takes about a minute)
 - **Earlier project (Stage 1):** https://github.com/ManaswiYadamreddy/CRAFT
-- **This repo:** https://github.com/ManaswiYadamreddy/CleanCue
+- **This repo:** https://github.com/ManaswiYadamreddy/FaceAnchor
 
 <p align="center"><img src="docs/readme/hero_before_after.jpg" width="560" alt="Clean original, degraded input and OSDFace output for three FFHQ test faces"></p>
 <p align="center"><sub>Three FFHQ test faces. Top: clean original. Middle: the damaged input the model sees. Bottom: official OSDFace output.
@@ -49,7 +49,7 @@ tested inside the full diffusion model.
 ![CRAFT qualitative result on a CelebA test face](docs/readme/craft_celeba.jpg)
 <sub>CelebA test face. Columns: clean, damaged, our OSDFace reimplementation, CRAFT, published OSDFace.</sub>
 
-## Stage 2: CleanCue research on OSDFace
+## Stage 2: FaceAnchor research on OSDFace
 
 **How OSDFace works.** It is Stable Diffusion 2.1 run for one step, with a LoRA. The damaged face goes two
 ways: a VAE encoder turns it into an image latent, and a codebook encoder turns it into 77 VQ codes that
@@ -90,7 +90,7 @@ output by 0.002 LPIPS; an all-zero prompt by 0.022. The remaining error to the t
 
 <p align="center"><img src="docs/readme/code_information.png" width="600" alt="Small decoder rebuilding the clean face from each code set"></p>
 
-So CRAFT's goal (better codes) and this result do not contradict each other: CleanCue tested whether better
+So CRAFT's goal (better codes) and this result do not contradict each other: FaceAnchor tested whether better
 codes help a diffusion model that already sees the damaged photo, found they do not as used, and explained why.
 A follow-up confirmed the lesson: 4 prompt tokens built from the identity vector of the **clean** photo
 brought faces 0.21 degrees closer to the real person (significant), and the gain vanished when swapped with
