@@ -37,21 +37,14 @@ ONNX_ROOT = f"{MOUNT}/onnx"          # shared by every GPU type
 ENGINES = f"{MOUNT}/engines"         # one folder per GPU type + TensorRT version
 SCALEDOWN_S = 60
 
+# The GPU image is the repo's own Dockerfile (deploy/server/Dockerfile): the same image `docker build` makes, with the
+# code COPY'd in from the repo (context = repo root, filtered by .dockerignore). RUN_AS=root because Modal appends its
+# runtime layers after the Dockerfile's last USER line.
 image = (
-    modal.Image.from_registry("pytorch/pytorch:2.4.0-cuda12.1-cudnn9-runtime")
-    .apt_install("libgl1", "libglib2.0-0")
-    .add_local_file(str(ROOT / "deploy/server/requirements.txt"), "/tmp/requirements.txt", copy=True)
-    .add_local_file(str(ROOT / "deploy/server/requirements-trt.txt"), "/tmp/requirements-trt.txt", copy=True)
-    .run_commands(
-        # keep the base image's torch/torchvision (the evaluated versions); pip must not replace them
-        "python -c \"import torch, torchvision; print(f'torch=={torch.__version__}'); "
-        "print(f'torchvision=={torchvision.__version__}')\" > /tmp/constraints.txt",
-        "pip install --no-cache-dir -r /tmp/requirements.txt -c /tmp/constraints.txt",
-        "pip install --no-cache-dir -r /tmp/requirements-trt.txt -c /tmp/constraints.txt",
-    )
-    .env({"BUNDLE_DIR": BUNDLE, "ENGINE_ROOT": ENGINES, "BACKEND": "auto", "HOME": "/tmp", "MPLCONFIGDIR": "/tmp/mpl", "PYTHONUNBUFFERED": "1"})
-    # default ignore drops non-.py files; the web page (deploy/server/static/index.html) must be included
-    .add_local_python_source("hqprompt", "deploy", ignore=["**/__pycache__/**", "**/*.pyc"])
+    modal.Image.from_dockerfile(str(ROOT / "deploy/server/Dockerfile"), context_dir=str(ROOT),
+                                ignore=modal.FilePatternMatcher.from_file(str(ROOT / ".dockerignore")),
+                                build_args={"RUN_AS": "root"})
+    .env({"BUNDLE_DIR": BUNDLE, "ENGINE_ROOT": ENGINES, "BACKEND": "auto"})
 )
 
 app = modal.App("face-restore", image=image)

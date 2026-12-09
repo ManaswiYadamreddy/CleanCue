@@ -162,7 +162,9 @@ How it is served:
   reloads the bundle with the server's own loader before it ships.
 - **FastAPI service** (`deploy/server/`): demo page, `/health`, `/api/restore` (JSON) and `/api/restore.png`.
   Face detection and FFHQ-style alignment, paste-back into the full photo, rate limits (6 requests per minute
-  per visitor, 300 per day), upload size limit, photos kept in memory only. A Dockerfile is included.
+  per visitor, 300 per day), upload size limit, photos kept in memory only. Packaged with Docker: the live GPU
+  service on Modal is built from the repo's own `deploy/server/Dockerfile`, so the same image also runs with
+  `docker run --gpus all`.
 - **Modal serverless GPU:** L4 by default with A10G as fallback, at most one container, stops after 60 s idle.
   A small CPU function serves the page instantly; the GPU warms up (landmarks, MUSIQ, one restore per mode)
   before reporting ready.
