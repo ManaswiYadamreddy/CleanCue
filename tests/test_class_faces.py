@@ -58,3 +58,10 @@ def test_grid_captions_and_missing_images(hqp_root):
     os.remove(f"{root}/b/images/y.png")
     with pytest.raises(FileNotFoundError):
         cf.main(["grid", "--out", out, "--col", f"A={root}/a", "--col", f"B={root}/b", "--out_root", root])
+
+
+def test_parse_col_label_may_contain_equals():
+    assert cf.parse_col("t = 399 (OSDFace)=/a/b:/c/d") == ("t = 399 (OSDFace)", "/a/b", "/c/d")
+    assert cf.parse_col("Original photo=/a/b") == ("Original photo", "/a/b", None)
+    with pytest.raises(ValueError):
+        cf.parse_col("no dir")

@@ -168,9 +168,9 @@ if want report; then
   for L in clean sev0 sev1; do SETS+=(--set "official FFHQ $L (in-sample: the rule was fitted on these rows)=$TT/off_ffhq_$L"); done
   for x in "celeba_clean CelebA HQ as input (clean)" "celeba_sev1 CelebA HQ degraded at sev1" \
            "celeba_sev2 CelebA HQ degraded at sev2" "celeba_heavy CelebA self-generated LQ (heavy)" "lfw LFW (real, no GT)"; do
-    set -- $x; k=$1; shift; SETS+=(--set "official, $*=$TT/off_$k")
+    set -- $x; k=$1; shift; SETS+=(--set "official, $*=$TT/off_$k/rule")
   done
-  if want row2; then for L in clean sev0 sev1; do SETS+=(--set "row 2, FFHQ $L=$TT/row2_ffhq_$L"); done; fi
+  if want row2; then for L in clean sev0 sev1; do SETS+=(--set "row 2, FFHQ $L=$TT/row2_ffhq_$L/rule"); done; fi
   step "report" $PY -m hqprompt.transfer_t report --rule "$RULE" "${SETS[@]}" --out "$TT/report.md" --notes \
     "Run $(date '+%F %H:%M') on $(nvidia-smi --query-gpu=name --format=csv,noheader | head -1); the reused t=399 outputs came from final_all.sh (A40) and overnight.sh." \
     "CelebA sev1/sev2 use the FFHQ sweep degradation (hqprompt/degrade.py LEVELS) applied to CelebA HQ; the CelebA heavy LQ set is self-generated, not the official one." \

@@ -113,7 +113,7 @@ def parse_col(spec: str) -> tuple[str, str, str | None]:
     """'Label=IMG_DIR' or 'Label=IMG_DIR:EVAL_DIR' -> (label, img_dir, eval_dir|None)."""
     if "=" not in spec:
         raise ValueError(f"--col {spec!r}: expected LABEL=IMG_DIR[:EVAL_DIR]")
-    label, rest = spec.split("=", 1)
+    label, rest = spec.rsplit("=", 1)   # labels may contain "=" ("t = 399"); paths do not
     img_dir, _, eval_dir = rest.partition(":")
     if not label or not img_dir:
         raise ValueError(f"--col {spec!r}: empty label or dir")

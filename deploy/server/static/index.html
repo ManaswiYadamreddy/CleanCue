@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Faithful face restoration</title>
+<style>
+  :root { --fg:#1d1d1f; --muted:#5f6368; --line:#e2e2e6; --accent:#2457c5; --bg:#fafafa; --warn:#8a4b00; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--fg); background:var(--bg); }
+  main { max-width:1040px; margin:0 auto; padding:32px 20px 64px; }
+  h1 { font-size:28px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 24px; }
+  form { background:#fff; border:1px solid var(--line); border-radius:12px; padding:20px; display:grid; gap:16px; }
+  fieldset { border:0; padding:0; margin:0; display:grid; gap:8px; }
+  legend { font-weight:600; margin-bottom:6px; }
+  label.opt { display:flex; gap:10px; align-items:flex-start; cursor:pointer; }
+  label.opt small { display:block; color:var(--muted); }
+  button { justify-self:start; background:var(--accent); color:#fff; border:0; border-radius:8px; padding:10px 18px; font-size:16px; cursor:pointer; }
+  button:disabled { opacity:.6; cursor:wait; }
+  #status { min-height:24px; color:var(--muted); }
+  #status.err { color:#b3261e; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:16px; margin-top:24px; }
+  figure { margin:0; background:#fff; border:1px solid var(--line); border-radius:12px; padding:12px; }
+  figure img { width:100%; height:auto; display:block; border-radius:6px; }
+  figcaption { font-weight:600; margin-bottom:8px; }
+  .note { margin-top:28px; padding:14px 16px; border-left:4px solid var(--warn); background:#fff7ec; color:#4a3000; border-radius:6px; }
+  .info { color:var(--muted); font-size:14px; margin-top:8px; }
+  a.dl { font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Faithful face restoration</h1>
+  <p class="sub">One-step diffusion face restoration (OSDFace), fine-tuned with a 3D face-shape loss to keep the person's identity.
+    Upload a blurry, low-resolution or compressed photo with a face.</p>
+
+  <form id="f">
+    <fieldset>
+      <legend>1. Photo</legend>
+      <input type="file" id="file" name="file" accept="image/png,image/jpeg,image/webp" required>
+    </fieldset>
+    <fieldset>
+      <legend>2. Model</legend>
+      <label class="opt"><input type="radio" name="mode" value="faithful" checked>
+        <span>Faithful (our model)<small>Closer to the real person's identity; slightly less sharp-looking.</small></span></label>
+      <label class="opt"><input type="radio" name="mode" value="realistic">
+        <span>Realistic (official OSDFace + adaptive timestep)<small>The most realistic-looking output. On photos that are already good, it changes the face less.</small></span></label>
+    </fieldset>
+    <fieldset>
+      <legend>3. Options</legend>
+      <label class="opt"><input type="checkbox" id="align" checked>
+        <span>Find the face in the photo<small>Untick only if your image is already a square, centred face crop.</small></span></label>
+    </fieldset>
+    <button id="go" type="submit">Restore</button>
+    <div id="status" role="status" aria-live="polite"></div>
+  </form>
+
+  <div class="grid" id="out" hidden>
+    <figure><figcaption>Input (face crop)</figcaption><img id="in" alt="The face crop given to the model"></figure>
+    <figure><figcaption>Restored</figcaption><img id="res" alt="The restored face"><a class="dl" id="dlface" download="restored_face.png">Download</a></figure>
+    <figure id="photofig" hidden><figcaption>Restored, pasted back into your photo</figcaption><img id="photo" alt="Your photo with the restored face"><a class="dl" id="dlphoto" download="restored_photo.png">Download</a></figure>
+  </div>
+  <div class="info" id="info"></div>
+
+  <p class="note"><strong>Please note.</strong> The model invents fine detail (skin texture, hair, text) that was not in the photo.
+    Results can look like a different person, so do not use them to identify anyone.
+    Your photo is processed in memory and is not stored.</p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+$("f").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const file = $("file").files[0];
+  if (!file) return;
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("mode", document.querySelector("input[name=mode]:checked").value);
+  fd.append("align", $("align").checked ? "true" : "false");
+  $("go").disabled = true; $("status").className = ""; $("status").textContent = "Restoring… (the first request can take a little longer)";
+  try {
+    const r = await fetch("/api/restore", { method: "POST", body: fd });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.detail || `request failed (${r.status})`);
+    $("in").src = j.face_in; $("res").src = j.face_out; $("dlface").href = j.face_out;
+    $("photofig").hidden = !j.photo_out;
+    if (j.photo_out) { $("photo").src = j.photo_out; $("dlphoto").href = j.photo_out; }
+    $("out").hidden = false;
+    const i = j.info;
+    $("info").textContent = `Mode: ${i.mode} · timestep ${i.timestep}` + (i.input_musiq !== undefined ? ` (input quality score ${i.input_musiq.toFixed(1)})` : "")
+      + ` · model ${Math.round(i.model_ms)} ms · total ${Math.round(i.total_ms)} ms`;
+    $("status").textContent = "";
+  } catch (e) {
+    $("status").className = "err"; $("status").textContent = e.message;
+  } finally { $("go").disabled = false; }
+});
+</script>
+</body>
+</html>

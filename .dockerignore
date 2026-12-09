@@ -1,0 +1,6 @@
+# Only the code the server needs goes into the Docker image (weights are mounted at run time).
+*
+!hqprompt/
+!deploy/
+**/__pycache__
+**/*.pyc
