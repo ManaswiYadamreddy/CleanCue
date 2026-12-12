@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 520" width="760" height="520" font-family="Helvetica Neue, Arial, sans-serif" role="img" aria-label="Training setup shared by every model">
+<title>Training setup shared by every model</title>
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#444"/></marker><marker id="ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#c8553d"/></marker><marker id="ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2c6fbb"/></marker><marker id="ahg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#3a8a4a"/></marker></defs>
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="20" y="26" font-size="15" text-anchor="start" font-weight="bold" fill="#222">One training recipe for every model</text>
+<rect x="20" y="70" width="92" height="112" rx="8" fill="#fff" stroke="#555" stroke-width="1.5"/>
+<ellipse cx="66.0" cy="100" rx="14.4" ry="18.0" fill="none" stroke="#999" stroke-width="1.3"/><circle cx="60.6" cy="95.5" r="1.62" fill="#999"/><circle cx="71.4" cy="95.5" r="1.62" fill="#999"/><path d="M60.6,107.2 Q66.0,111.7 71.4,107.2" fill="none" stroke="#999" stroke-width="1.3"/>
+<text x="66.0" y="138" font-size="13" text-anchor="middle" font-weight="bold" fill="#222">Damaged</text>
+<text x="66.0" y="154" font-size="12" text-anchor="middle" font-weight="normal" fill="#222">face</text>
+<rect x="140" y="86" width="130" height="80" rx="8" fill="#f2f2f2" stroke="#888888" stroke-width="1.5"/>
+<text x="205.0" y="113.55" font-size="13" text-anchor="middle" font-weight="bold" fill="#222">Codebook</text>
+<text x="205.0" y="130.55" font-size="12" text-anchor="middle" font-weight="normal" fill="#222">encoder</text>
+<text x="205.0" y="147.55" font-size="12" text-anchor="middle" font-weight="normal" fill="#222">→ 256 codes</text>
+<rect x="298" y="86" width="160" height="80" rx="8" fill="#dff0e0" stroke="#3a8a4a" stroke-width="1.5"/>
+<text x="378.0" y="114.2" font-size="12" text-anchor="middle" font-weight="bold" fill="#222">Prompt projection</text>
+<text x="378.0" y="130.2" font-size="11" text-anchor="middle" font-weight="normal" fill="#222">(retrained) 0.4 M</text>
+<text x="378.0" y="146.2" font-size="11" text-anchor="middle" font-weight="normal" fill="#222">+ token positions 0.26 M</text>
+<rect x="486" y="58" width="172" height="136" rx="8" fill="#f2f2f2" stroke="#888" stroke-width="1.5"/>
+<text x="572" y="80" font-size="13" text-anchor="middle" font-weight="bold" fill="#222">VAE + UNet, one step</text>
+<text x="572" y="97" font-size="12" text-anchor="middle" font-weight="normal" fill="#222">official weights, frozen</text>
+<rect x="498" y="110" width="148" height="72" rx="8" fill="#dff0e0" stroke="#3a8a4a" stroke-width="1.5"/>
+<text x="572.0" y="134.2" font-size="12" text-anchor="middle" font-weight="bold" fill="#222">+ new LoRA, 3.3 M</text>
+<text x="572.0" y="150.2" font-size="11" text-anchor="middle" font-weight="normal" fill="#222">rank 16, on 128</text>
+<text x="572.0" y="166.2" font-size="11" text-anchor="middle" font-weight="normal" fill="#222">attention layers</text>
+<rect x="678" y="70" width="72" height="112" rx="8" fill="#fff" stroke="#555" stroke-width="1.5"/>
+<ellipse cx="714.0" cy="100" rx="14.4" ry="18.0" fill="none" stroke="#555" stroke-width="1.3"/><circle cx="708.6" cy="95.5" r="1.62" fill="#555"/><circle cx="719.4" cy="95.5" r="1.62" fill="#555"/><path d="M708.6,107.2 Q714.0,111.7 719.4,107.2" fill="none" stroke="#555" stroke-width="1.3"/>
+<text x="714.0" y="138" font-size="13" text-anchor="middle" font-weight="bold" fill="#222">Restored</text>
+<text x="714.0" y="154" font-size="12" text-anchor="middle" font-weight="normal" fill="#222">face</text>
+<polyline points="112,126 138,126" fill="none" stroke="#444" stroke-width="1.6" marker-end="url(#ah)"/>
+<polyline points="270,126 296,126" fill="none" stroke="#444" stroke-width="1.6" marker-end="url(#ah)"/>
+<polyline points="458,126 484,126" fill="none" stroke="#444" stroke-width="1.6" marker-end="url(#ah)"/>
+<polyline points="658,126 676,126" fill="none" stroke="#444" stroke-width="1.6" marker-end="url(#ah)"/>
+<polyline points="66,70 66,46 572,46 572,56" fill="none" stroke="#444" stroke-width="1.6" marker-end="url(#ah)"/>
+<text x="320" y="41" font-size="12" text-anchor="middle" font-weight="normal" fill="#555">damaged face into the VAE encoder</text>
+<rect x="132" y="78" width="146" height="96" rx="10" fill="none" stroke="#c8553d" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="205" y="194" font-size="12" text-anchor="middle" font-weight="bold" fill="#c8553d">Proposal 1: swap the codes</text>
+<rect x="20" y="250" width="92" height="112" rx="8" fill="#fff" stroke="#555" stroke-width="1.5"/>
+<ellipse cx="66.0" cy="280" rx="14.4" ry="18.0" fill="none" stroke="#555" stroke-width="1.3"/><circle cx="60.6" cy="275.5" r="1.62" fill="#555"/><circle cx="71.4" cy="275.5" r="1.62" fill="#555"/><path d="M60.6,287.2 Q66.0,291.7 71.4,287.2" fill="none" stroke="#555" stroke-width="1.3"/>
+<text x="66.0" y="318" font-size="13" text-anchor="middle" font-weight="bold" fill="#222">Clean</text>
+<text x="66.0" y="334" font-size="12" text-anchor="middle" font-weight="normal" fill="#222">original</text>
+<rect x="140" y="226" width="610" height="196" rx="10" fill="#fafafa" stroke="#555" stroke-width="1.5"/>
+<text x="160" y="250" font-size="14" text-anchor="start" font-weight="bold" fill="#222">Training loss: restored face vs clean original</text>
+<circle cx="166" cy="274" r="3" fill="#555"/>
+<text x="178" y="278" font-size="13" text-anchor="start" font-weight="normal" fill="#222">Pixel error (mean squared error)</text>
+<text x="720" y="278" font-size="13" text-anchor="end" font-weight="bold" fill="#222">× 1</text>
+<circle cx="166" cy="298" r="3" fill="#555"/>
+<text x="178" y="302" font-size="13" text-anchor="start" font-weight="normal" fill="#222">DISTS (frozen network; compares structure and texture)</text>
+<text x="720" y="302" font-size="13" text-anchor="end" font-weight="bold" fill="#222">× 1</text>
+<circle cx="166" cy="322" r="3" fill="#555"/>
+<text x="178" y="326" font-size="13" text-anchor="start" font-weight="normal" fill="#222">ArcFace identity (frozen face recognizer, ResNet-18)</text>
+<text x="720" y="326" font-size="13" text-anchor="end" font-weight="bold" fill="#222">× 0.1</text>
+<circle cx="166" cy="346" r="3" fill="#555"/>
+<text x="178" y="350" font-size="13" text-anchor="start" font-weight="normal" fill="#222">Anchor term: stay close to official OSDFace's output</text>
+<text x="720" y="350" font-size="13" text-anchor="end" font-weight="bold" fill="#222">× 1</text>
+<rect x="156" y="360" width="580" height="48" rx="8" fill="#eaf1fa" stroke="#2c6fbb" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="168" y="378" font-size="13" text-anchor="start" font-weight="bold" fill="#2c6fbb">Proposal 2: + 3D face-shape loss (D3DFR, ResNet-50, frozen)</text>
+<text x="168" y="397" font-size="12" text-anchor="start" font-weight="normal" fill="#333">compares 80 identity + 64 expression coefficients</text>
+<text x="720" y="378" font-size="13" text-anchor="end" font-weight="bold" fill="#2c6fbb">× λ</text>
+<polyline points="714,184 714,224" fill="none" stroke="#444" stroke-width="1.6" marker-end="url(#ah)"/>
+<polyline points="112,306 138,306" fill="none" stroke="#444" stroke-width="1.6" marker-end="url(#ah)"/>
+<polyline points="572,224 572,184" fill="none" stroke="#3a8a4a" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#ahg)"/>
+<polyline points="378,224 378,168" fill="none" stroke="#3a8a4a" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#ahg)"/>
+<text x="386" y="206" font-size="12" text-anchor="start" font-weight="normal" fill="#2d6e3a">gradients</text>
+<text x="580" y="214" font-size="12" text-anchor="start" font-weight="normal" fill="#2d6e3a">gradients</text>
+<text x="140" y="446" font-size="13" text-anchor="start" font-weight="bold" fill="#2d6e3a">Gradients update only the green parts: about 4 M parameters, 0.4% of the 0.98 B model.</text>
+<text x="140" y="466" font-size="12" text-anchor="start" font-weight="normal" fill="#333">Same for every model: 10,000 FFHQ faces · AdamW, learning rate 5e-5 · 10,000 steps · batch 2</text>
+<rect x="20" y="495" width="22" height="14" rx="3" fill="#dff0e0" stroke="#3a8a4a" stroke-width="1.5"/>
+<text x="48" y="506" font-size="12" text-anchor="start" font-weight="normal" fill="#333">trained by me</text>
+<rect x="155.8" y="495" width="22" height="14" rx="3" fill="#f2f2f2" stroke="#888888" stroke-width="1.5"/>
+<text x="183.8" y="506" font-size="12" text-anchor="start" font-weight="normal" fill="#333">official OSDFace, frozen</text>
+<rect x="364.20000000000005" y="495" width="22" height="14" rx="3" fill="#ffffff" stroke="#c8553d" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="392.20000000000005" y="506" font-size="12" text-anchor="start" font-weight="normal" fill="#333">Proposal 1</text>
+<rect x="480.20000000000005" y="495" width="22" height="14" rx="3" fill="#ffffff" stroke="#2c6fbb" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="508.20000000000005" y="506" font-size="12" text-anchor="start" font-weight="normal" fill="#333">Proposal 2</text>
+<line x1="596.2" y1="501" x2="618.2" y2="501" stroke="#3a8a4a" stroke-width="1.6" stroke-dasharray="5 4"/>
+<text x="624.2" y="506" font-size="12" text-anchor="start" font-weight="normal" fill="#333">gradients</text>
+</svg>

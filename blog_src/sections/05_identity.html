@@ -1,0 +1,28 @@
+<section id="identity">
+<h2>5. Testing the conjecture: an identity prompt</h2>
+
+<p>The clean way to test the conjecture is to hold everything fixed and change only <em>where the prompt's information comes from</em>: in one model the tokens describe something the damaged photo does not contain; in the control they are computed from the damaged photo itself. The conjecture predicts that the first helps and the second does not. It would be falsified if both helped equally (then any extra tokens help, whatever they carry) or if neither did (then the prompt pathway is the problem after all).</p>
+
+<p>As the new information I chose identity. ArcFace <a class="cite" href="#ref-arcface">[16]</a> is a face-recognition network that maps a face to a 512-number vector, with photos of the same person close together. I turned that vector into four extra prompt tokens with a learned linear layer, and appended them after OSDFace's code tokens. To avoid the quiet-token problem from Section 4, each identity token is rms-normalised and then multiplied by a learnable gain that starts at 0.1. That is about four times a code token's size, in the range where the gain sweep showed the UNet responds without breaking.</p>
+
+<ul>
+<li><b>A, identity from the clean photo:</b> ArcFace of the clean original. This is new information, and an oracle in the same sense as before.</li>
+<li><b>B, identity from the damaged photo (control):</b> ArcFace of the damaged input. Same architecture, but nothing the UNet could not in principle get from its input.</li>
+</ul>
+
+<p>Both were trained identically, without the anchor term (the loss that keeps outputs close to official OSDFace's, which Section 8 shows pulls every fine-tune toward the prompt-ignoring original), and both are compared with the same anchor-free training without identity tokens. All numbers are on the 500 FFHQ test faces with paired-bootstrap 95% confidence intervals.</p>
+
+<figure><img src="figures/idprompt.png" alt="Bar charts with 95% confidence intervals: change in identity angle from identity tokens built from the clean photo and from the damaged photo, and own versus swapped identity" loading="lazy"><figcaption><b>Fig. ?</b> Identity prompt, 500 FFHQ test faces (CelebA bar: 3,000 faces); lines are 95% confidence intervals. Left: change in the identity angle (Deg) compared with the same training without identity tokens. Right: the person's own identity tokens versus another person's. Bars at zero mean the prompt content is ignored.</figcaption></figure>
+
+<p><b>The clean-photo identity is used.</b> Model A's outputs are 0.21° closer to the real person than the training without identity tokens (Deg −0.21° [−0.27°, −0.14°]). LPIPS improves very slightly (−0.0004 [−0.0007, −0.0000]) and realism is unchanged (MUSIQ +0.03, not significant). One caution: Deg is measured with the same ArcFace network that produces the identity tokens, and that also appears in every model's training loss, so it could flatter A. I therefore also used an independent identity measure, the distance between 3D face-shape identity coefficients from a separate 3D face reconstruction network (D3DFR <a class="cite" href="#ref-d3dfr">[14]</a>; 1 − cosine, lower is better). It agrees: −0.0011 [−0.0019, −0.0003].</p>
+
+<p><b>The damaged-photo identity is not.</b> Model B shows no identity gain (Deg +0.01° [−0.04°, +0.07°]), and on the independent 3D measure it is even slightly worse (+0.0010 [+0.0003, +0.0018]). Compared directly, A beats B by 0.22° in Deg and 0.0021 in the 3D measure.</p>
+
+<p><b>Swap test.</b> To check that A uses the <em>content</em> of its tokens and not just their presence, I gave each test face another person's identity tokens. For A the gain disappears: its own identity is 0.24° better than a swapped one ([−0.29°, −0.20°]; 3D measure −0.0022), and its outputs change by 0.0089 LPIPS when the identity is swapped. For B swapping changes nothing (Deg −0.004° [−0.028°, +0.019°], not significant). The learned gains point the same way: A's gain grew from 0.1 to 0.114 during training, while B's shrank to 0.088, just as the code-token gain did in Section 4.</p>
+
+<p><b>CelebA.</b> On 3,000 CelebA-Test faces (with damage I generated myself using the same recipe; no retraining), A beats B by 0.55° in Deg ([−0.59°, −0.51°]) and by 0.0063 on the 3D measure ([−0.0069, −0.0057]), a larger gap than on FFHQ. MUSIQ is slightly lower for A (−0.03).</p>
+
+<div class="callout"><b>Result.</b> The same tokens help when they carry information the damaged photo lacks, and do nothing when they are computed from the damaged photo. This is what the conjecture predicts, and it explains Proposal 1's failure from the other side: cleaner codes from the same damaged photo add nothing new.</div>
+
+<p><b>Limits.</b> This is not a blind restorer: model A needs a clean photo of the same person, so it fits a setting such as restoring old photos in a personal album where a good recent photo of the person exists, not restoring an unknown face. In my experiments that clean photo was the ground truth itself, which is the most favourable case; a different photo of the same person would carry less exact information. And the effect is small: 0.2° out of an identity angle of about 31°. I therefore treat this as evidence for the conjecture, not as a method, and it is not part of the deployed demo.</p>
+</section>

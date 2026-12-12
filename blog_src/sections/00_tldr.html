@@ -1,0 +1,10 @@
+<div class="tldr">
+<h2>TL;DR</h2>
+<ul>
+<li><b>The setting.</b> OSDFace restores a damaged face photo with one pass of a fine-tuned Stable Diffusion. Its outputs look very realistic, but the person can drift. I tried two ways to make it more faithful, each tested against the same training recipe and a measured chance level.</li>
+<li><b>Proposal 1 (a cleaner codebook prompt) failed, and the failure explains how OSDFace works.</b> Even codes taken from the clean original barely change the output. The code tokens are about 39&times; smaller than the text tokens Stable Diffusion was trained on, so cross-attention just averages them. More importantly, they repeat what the damaged photo already shows. A prompt that carries new information (an identity vector from a clean photo of the person) <em>is</em> used: faces come out 0.21&deg; closer to the real person.</li>
+<li><b>Proposal 2 (a 3D face-shape loss) helps a little.</b> Faces come out 0.22&deg; closer in identity angle, about 100&times; the seed noise. The gain replicated in a second run and grew with the loss weight. It costs 0.16 points of realism (MUSIQ).</li>
+<li><b>A fault and a free fix.</b> Given an already-clean face, OSDFace changes the identity by 16.5&deg;, because its timestep is fixed at 399. Picking the timestep per image from a no-reference quality score cuts the error on clean faces by 18&ndash;19% with no retraining. The same rule, never refitted, works on CelebA and on my fine-tune.</li>
+<li><b>Honest size.</b> All identity gains are tenths of a degree out of about 31&deg;, and my fine-tunes give up 1&ndash;2 MUSIQ points of realism next to OSDFace. Both shipped configurations run in a <a href="https://manaswiyadamreddy--face-restore.us-east.modal.run">public demo</a>.</li>
+</ul>
+</div>

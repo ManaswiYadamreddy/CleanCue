@@ -1,0 +1,24 @@
+<section id="intro">
+<h2>1. Introduction</h2>
+
+<p>Take an old, blurry, heavily compressed photo of someone you know and ask a model to "restore" it. You want two things at once. The result should look like a real, sharp photograph: this is <em>realism</em>. And it should still be <em>that person</em>, with the same face shape, eyes and expression, not a plausible stranger: this is <em>faithfulness</em>. A badly damaged photo cannot pin down every detail, so the model must invent some; the question is whether what it invents changes who the person is.</p>
+
+<p>Diffusion models are very good at the realism half. Until recently they were also slow, needing tens to hundreds of network evaluations per image. One-step methods such as OSDFace <a class="cite" href="#ref-osdface">[1]</a> adapt Stable Diffusion so that a single network pass turns a damaged face into a clean one. OSDFace's outputs look sharp and natural, but when I compared them with the true faces, the identity of the person could drift.</p>
+
+<figure><img src="figures/hero.jpg" alt="Three test faces: clean original, damaged input, official OSDFace output and 3D-loss model output" loading="lazy"><figcaption><b>Fig. ?.</b> Three faces from my held-out FFHQ test set. Columns: the clean original, the damaged input the model receives, the output of official OSDFace, and the output of my 3D-loss model (Section 6). The number under each output is its identity angle to the clean original (lower = closer to the real person; defined in Section 3). I picked these faces on purpose: the outputs are sharp, yet at about 56&ndash;62&deg; they are among the largest identity drifts in the test set (the average is 32.9&deg; for official OSDFace). My model is about 1&deg; closer on these three. On an average face the gain is 0.22&deg;.</figcaption></figure>
+
+<p>This post is my final project report. I started with two proposals for making OSDFace more faithful without giving up its one-step speed:</p>
+<ul>
+<li><b>Proposal 1: a cleaner prompt.</b> Instead of a text prompt, OSDFace conditions on a list of "codes" looked up in a dictionary (a <em>codebook</em>) that was learned on damaged faces. A codebook learned on clean faces should describe the face better, so prompting with clean-face codes should give more faithful restorations.</li>
+<li><b>Proposal 2: a 3D face-shape loss.</b> Nothing in OSDFace's training explicitly checks the geometry of the face. A frozen 3D face network can estimate face-shape and expression numbers for the output and the true face; penalising their difference during training should keep the true face shape.</li>
+</ul>
+
+<p>Proposal 1 failed, and most of this post is about why, because the reason turned out to be more useful than the original idea. In short, there are three findings:</p>
+<ol>
+<li><b>OSDFace almost ignores its prompt.</b> Even codes taken from the clean original (a best case no real system has) improve the error by only 0.0011 LPIPS and leave identity unchanged. Giving every face another face's codes changes the output by about 0.002 LPIPS, against a remaining error to the true face of about 0.25. The code tokens are about 39&times; quieter than Stable Diffusion's text tokens and, more fundamentally, repeat what the damaged photo already shows. A prompt that carries genuinely new information, an identity vector from a clean photo of the person, <em>is</em> used: faces end up 0.21&deg; closer to the real person, but only when such a clean photo exists.</li>
+<li><b>A 3D face-shape loss helps a little.</b> It moves outputs 0.22&deg; closer to the real person in identity angle (about 100&times; the gap between two training runs of the same model; it held in a second run), at a small cost in realism. Out of about 31&deg;, that is small.</li>
+<li><b>OSDFace changes faces that are already clean.</b> Fed a clean face, it moves the identity by 16.5&deg;. The cause is its fixed diffusion timestep. A training-free rule that picks the timestep per image from a no-reference quality score cuts the error on clean faces by 18&ndash;19%, on a second dataset and on a second model as well, and leaves damaged inputs untouched.</li>
+</ol>
+
+<p>The two configurations that came out of this work, a faithful one (the 3D-loss model) and a realistic one (official OSDFace plus the timestep rule), run in a public demo at <a href="https://manaswiyadamreddy--face-restore.us-east.modal.run">manaswiyadamreddy--face-restore.us-east.modal.run</a> (Section 9). The code is at <a href="https://github.com/ManaswiYadamreddy/FaceAnchor">github.com/ManaswiYadamreddy/FaceAnchor</a>.</p>
+</section>

@@ -1,0 +1,103 @@
+<section id="prompt">
+<h2>4. Proposal 1: a cleaner prompt, and why it failed</h2>
+
+<p>This project started from a hypothesis I brought over from an earlier team project, CRAFT <a class="cite" href="#ref-craft">[28]</a>. OSDFace <a class="cite" href="#ref-osdface">[1]</a> does not use a text prompt. Instead, a codebook encoder looks at the damaged face and describes it with entries from a learned dictionary of face patches (a <em>codebook</em>, in the style of VQGAN <a class="cite" href="#ref-vqgan">[6]</a> and CodeFormer <a class="cite" href="#ref-codeformer">[7]</a>). Those entries, projected to the width of Stable Diffusion's text tokens, replace the text prompt and enter the UNet through cross-attention. The codebook OSDFace uses was learned on <em>damaged</em> faces. The same checkpoint also contains a second codebook learned on <em>clean</em> faces. The idea was simple: codes from the clean-face codebook should describe the face better, so a prompt built from them should give more faithful restorations.</p>
+
+<h3 id="prompt-what">4.1 What the prompt actually is</h3>
+
+<p>The codebook encoder splits the 512×512 face into a 16×16 grid, so there are 256 patches, and snaps each patch to its nearest entry among 1,024 codebook entries. Official OSDFace then sorts the patches by how well they matched, keeps the first 77 <em>distinct</em> codes (77 is the length of a CLIP text prompt <a class="cite" href="#ref-clip">[24]</a>), and fills any empty slots with a padding token. On 100 test faces, on average 63 of the 77 slots hold a real code; the rest are padding. These tokens carry no position information, so cross-attention sees an unordered set of codes, not a picture. Across all 500 test faces only 156 of the 1,024 codebook entries ever appear.</p>
+
+<p>For my fine-tunes I kept all 256 patch codes and gave each grid position a learned position vector, so that a cleaner code could also say <em>where</em> it belongs. Proposal 1 changes exactly one thing: which codebook the 256 codes come from.</p>
+
+<h3 id="prompt-test">4.2 A fair test with a best case built in</h3>
+
+<p>At test time a real system only has the damaged photo, so clean-face codes would have to be <em>predicted</em> from it. That is only worth building if perfect clean-face codes would help, so I tested the best case first. I trained three fine-tunes that are identical in every way (same LoRA, same losses, same data, same 10,000 steps, same seed) except for the prompt:</p>
+<ul>
+<li><b>Baseline fine-tune:</b> OSDFace's own codes, taken from the damaged face.</li>
+<li><b>Fixed-prompt fine-tune:</b> one learned prompt shared by every face. This is the "no information" control.</li>
+<li><b>Clean-code fine-tune:</b> codes of the <em>clean original</em> from the clean-face codebook. This is an oracle: no real system has the clean original, so this is the best a perfect predictor could ever do.</li>
+</ul>
+
+<p>Before training I fixed a decision rule (a <em>pre-registered gate</em>). The clean-code fine-tune had to beat <em>both</em> other fine-tunes on at least two of three faithfulness metrics (LPIPS, the identity angle Deg, and landmark distance LMD), each with a paired-bootstrap 95% confidence interval that excludes zero, and its realism (MUSIQ) could not be clearly worse. If it passed, I would build the predictor. If not, I would stop.</p>
+
+<table class="results">
+<caption><b>Table ?.</b> Proposal 1 result: three fine-tunes trained identically except for the prompt, 500 FFHQ test faces with the training damage.</caption>
+<thead><tr><th>Prompt (three fine-tunes, trained identically)</th><th>LPIPS ↓</th><th>Deg ↓</th><th>MUSIQ ↑</th></tr></thead>
+<tbody>
+<tr><td>Codes from the damaged face (baseline fine-tune)</td><td>0.2408</td><td>31.62°</td><td>74.28</td></tr>
+<tr><td>One fixed prompt for every face</td><td>0.2407</td><td>31.62°</td><td>74.24</td></tr>
+<tr><td>Codes from the clean original (oracle)</td><td>0.2397</td><td>31.61°</td><td>74.22</td></tr>
+</tbody>
+</table>
+
+<p>The oracle won on one of three. Its LPIPS is lower than the baseline fine-tune's by 0.0011 [−0.0014, −0.0009] and lower than the fixed prompt's by 0.0010. Its identity angle did not change (−0.013° [−0.029°, +0.003°]), and landmarks did not improve (+0.83 [−0.01, +2.17]). Its MUSIQ was also significantly lower than the baseline fine-tune's (−0.055), which would have failed the gate on its own. Result: NO-GO.</p>
+
+<p>The LPIPS gain is statistically real, about 20 times the gap between two seeds of the baseline fine-tune (−0.00006), but it is about 0.5% of the remaining error, and identity did not move. And a fixed prompt with no information about the face did just as well as OSDFace's own codes. That made me suspicious of the prompt itself, so I ran a second test on official OSDFace with no training: keep the input, change only the prompt, and measure how much the output changes (LPIPS between the two outputs).</p>
+
+<figure><img src="figures/prompt_sensitivity.png" alt="Bar chart: how much official OSDFace's output changes when its prompt is swapped, replaced by padding, or zeroed, compared with the remaining error to the true face" loading="lazy"><figcaption><b>Fig. ?</b> How much official OSDFace's output changes when only the prompt is changed (mean LPIPS between the two outputs, 500 test faces), against the remaining error to the true face (0.255 for official OSDFace, 0.241 for the baseline fine-tune). Swapping in another face's codes changes the output by 0.002; replacing every code by the padding token by 0.008; setting the whole prompt to zero by 0.022.</figcaption></figure>
+
+<p>It barely reacts. Even setting the entire prompt to zeros changes the output by only 0.022, against a remaining error to the true face of 0.255. One caveat makes the swap test softer than it looks: because so few codes are in use, a swapped face still shares about 65% of its own codes. But even deleting the prompt entirely moves the output less than a tenth of the remaining error. The same holds across damage levels: from mild to severe damage the swap effect grows from 0.0005 to 0.0043 and the zero-prompt effect from 0.0059 to 0.0391, always far below the error.</p>
+
+<figure><img src="figures/swap_faces.jpg" alt="Three test faces restored by official OSDFace with their own codes, with another face's codes and with the prompt removed, plus amplified difference maps" loading="lazy"><figcaption><b>Fig. ?</b> Official OSDFace on three test faces with its own codes, with another face's codes, and with the prompt set to zero. The difference maps are |difference| × 8; without amplification the outputs look identical.</figcaption></figure>
+
+<p>So Proposal 1 did not fail because of the codebook: OSDFace hardly listens to its prompt. Why?</p>
+
+<h3 id="prompt-why">4.3 Why is the prompt ignored?</h3>
+
+<h4 id="prompt-quiet">(a) The code tokens are too quiet</h4>
+
+<p>Stable Diffusion <a class="cite" href="#ref-ldm">[3]</a> was trained with prompts from the CLIP text encoder. I measured the size of the tokens that enter cross-attention. OSDFace's code tokens have a root-mean-square value (rms) of 0.027 per dimension, and the padding token 0.018. CLIP text tokens have rms 1.05. The code tokens are about 39 times smaller than what the UNet was trained to read.</p>
+
+<p>Small tokens matter because of how attention works. In each cross-attention layer, a query \(q\) from the image attends over the prompt tokens \(c_1,\dots,c_N\) through keys \(k_j = W_k c_j\) and values \(v_j = W_v c_j\):</p>
+\[
+\mathrm{out}(q) = W_o \sum_{j=1}^{N} a_j\, v_j + b_o, \qquad a_j = \frac{\exp\!\big(q^\top k_j/\sqrt{d}\big)}{\sum_{l}\exp\!\big(q^\top k_l/\sqrt{d}\big)} .
+\]
+<p>When the tokens are tiny, all keys are tiny, so every score \(q^\top k_j/\sqrt{d}\) is close to zero. The softmax of near-equal scores is near-uniform, \(a_j \approx 1/N\), and the layer outputs roughly \(W_o W_v \bar c + b_o\), where \(\bar c\) is the average token. Every image location receives the same small average of the codes.</p>
+
+<p>The measurements match this picture. I measured how flat each layer's attention is with an entropy ratio: the attention entropy divided by its maximum, \(\log N\), so 1 means perfectly even weights. Over all 16 cross-attention layers (100 test faces) the code prompt gives a mean of 0.97, and 15 of the 16 layers are above 0.95. CLIP text prompts fed to the same UNet give 0.12–0.14. The cross-attention output is also small next to the image features it is added to: its norm is 0.09 of the residual stream on average, against 0.30 for a text prompt. Finally, an exact test. Stable Diffusion's key and value projections have no bias, so a zero prompt makes every value zero and leaves only the output bias \(b_o\). Zeroing the prompt and replacing each cross-attention output by \(b_o\) gave identical images (difference exactly 0). In other words, the "prompt removed" result in {{fig:prompt_sensitivity}} <em>is</em> what the model does without its prompt, and that is only 0.022 LPIPS away from what it does with it.</p>
+
+<figure><img src="figures/token_attention.png" alt="Left: token rms on a log scale for code tokens, padding token and CLIP text tokens. Right: attention entropy ratio per cross-attention layer for the code prompt and for CLIP text" loading="lazy"><figcaption><b>Fig. ?</b> Left: size (rms per dimension) of the tokens that enter cross-attention: code tokens 0.027, padding token 0.018, CLIP text tokens 1.05 (log scale). Right: attention flatness per cross-attention layer (entropy ratio; 1 = perfectly even). With code tokens attention is almost flat in 15 of 16 layers; with text it is sharply peaked.</figcaption></figure>
+
+<h4 id="prompt-louder">(b) Making the prompt louder</h4>
+
+<p>If quietness were the whole story, multiplying the tokens by a gain \(g\) should make the model listen. I first tried this at inference on official OSDFace, with a prediction written down in advance: the output change under swapped codes should grow more than 5× at a smaller gain than the one where quality to the true face worsens by more than 0.02 LPIPS. At \(g=3\) the swap effect grew 8×, from 0.002 to 0.016, while LPIPS to the true face worsened by only 0.005. At \(g=10\) the model broke (+0.145 LPIPS). So loudness does control how much the prompt matters, and the prediction held.</p>
+
+<p>Then the real test: does training <em>want</em> a louder prompt? I retrained the baseline fine-tune and the clean-code fine-tune with the tokens multiplied by a learnable gain that starts at 3. (These two runs also used a weaker pull toward official OSDFace's output and a higher learning rate for the prompt, to give the prompt every chance.) Training turned the gain back down, to 0.85 with OSDFace's codes and 0.75 with clean codes. The clean-code run now reacted more to its own codes than the other run did (output change under swapped codes 0.0087 vs 0.0033), but the gap between clean and damaged-face codes stayed tiny: LPIPS −0.0017 [−0.0021, −0.0013], identity −0.027° [−0.055°, +0.001°], not significant. The gate again said NO-GO.</p>
+
+<figure><img src="figures/gain.png" alt="Left: output change under swapped codes and LPIPS to the true face as a function of an inference gain. Right: the learnable gain decaying during training for both code types" loading="lazy"><figcaption><b>Fig. ?</b> Left: multiplying official OSDFace's tokens by a gain \(g\) at inference. At \(g=3\) swapping codes changes the output 8× more (0.002 → 0.016) for +0.005 LPIPS to the true face; at \(g=10\) restoration breaks. Right: a learnable gain started at 3 during fine-tuning; training turns it down to 0.85 (damaged-face codes) and 0.75 (clean-face codes).</figcaption></figure>
+
+<p>When training is free to make the codes louder and declines, the natural reading is that they are not worth listening to.</p>
+
+<h4 id="prompt-info">(c) Do clean-face codes even carry more information?</h4>
+
+<p>To answer this without any diffusion model in the way, I built a decoder-independent test. For each set of codes I trained an identical small decoder from scratch, on the same 4,000 training faces in the same order, to rebuild the clean face at 128×128 from the code map alone. Then I compared their errors on 500 test faces. The reconstructions are blurry, so all errors are high; only the comparison between code sets matters. If clean-face codes really describe a face better, their decoder should win.</p>
+
+<figure><img src="figures/code_info.png" alt="Bar chart of reconstruction LPIPS for each code set: codes from the damaged photo and from the clean photo, using either codebook, and no codes" loading="lazy"><figcaption><b>Fig. ?</b> How well a small decoder, trained from scratch, rebuilds the clean face (128×128, LPIPS, lower is better) from each code set, 500 test faces. From the damaged photo, clean-face-codebook codes are slightly <em>worse</em> than OSDFace's own (0.399 vs 0.381). With no codes the error is 0.68.</figcaption></figure>
+
+<p>They do not win. From the damaged photo, codes from the clean-face codebook give 0.399 LPIPS and OSDFace's damaged-face codes give 0.381: the clean-face codebook is worse by 0.017 [0.015, 0.020]. Even from the clean photo, the two codebooks tie (0.354 vs 0.353, not significant). The oracle codes (clean codebook, clean photo) beat OSDFace's codes by 0.027, but that gain comes from looking at the clean photo, not from the codebook. With no codes the decoder only reaches 0.68, so the codes do carry a lot of information about the face. It is just the same information, and it all comes from the damaged photo, which the UNet already sees through its image latent. A prompt that re-describes the input cannot add much.</p>
+
+<div class="callout"><b>Lesson: a check that passed for the wrong reason.</b> Before any training I ran a sanity check: does the clean-face branch reconstruct clean faces better than the damaged-face branch? It did, by +1.45 dB PSNR [1.24, 1.67] on 100 faces, and I took that as evidence that clean-face codes carry more information. But each branch was decoded by its <em>own</em> decoder, so the check measured codes and decoder together. The decoder-independent test above separates them, and the advantage disappears: the 1.45 dB came from the clean branch's better decoder. A check is only as good as the variable it isolates.</div>
+
+<h4 id="prompt-inversion">(d) Can the prompt channel carry information at all?</h4>
+
+<p>One possibility remained: perhaps the UNet simply cannot be steered through cross-attention, whatever the prompt holds. I tested this with a prompt inversion probe on official OSDFace. For each of 32 test faces I directly optimised something for 100 steps (same optimiser, same per-element step size, same starting point) to lower LPIPS to the true clean face. This uses the ground truth, so it is a capacity test, not a method. Starting LPIPS was 0.234.</p>
+<ul>
+<li><b>Free latent</b> (change the image latent directly): improvement 0.181. This is the reference for "how much can be fixed at all".</li>
+<li><b>Free prompt</b> (any 77 tokens): improvement 0.118, which is 65% of the free-latent improvement. The tokens grew to rms 0.25, about nine times their official size.</li>
+<li><b>Prompt bounded to the official token scale:</b> 0.051.</li>
+<li><b>Best mixture of real codebook entries</b> (any weighted average of the 156 codes in use, passed through OSDFace's projection): only 0.007, or 4%.</li>
+<li><b>One universal prompt</b> optimised on 400 training faces and applied to the 32 test faces: 0.017.</li>
+</ul>
+
+<figure><img src="figures/inversion.png" alt="Bar chart of LPIPS improvement for free prompt, bounded prompt, free latent, mixture of real codes and a universal prompt" loading="lazy"><figcaption><b>Fig. ?</b> Prompt inversion probe on official OSDFace (32 test faces, 100 optimisation steps against the clean face; starting LPIPS 0.234). A free prompt removes 65% of the error a free latent change removes; a mixture of real codebook entries removes only 4%.</figcaption></figure>
+
+<p>The equal step size favours the prompt (its elements are about 50 times smaller than the latent's), so 65% is if anything generous. Still, the channel is clearly capable: a prompt <em>can</em> steer the restoration a long way if it may be loud and say new things. It cannot say them in OSDFace's code vocabulary. The bottleneck is what the codes can express, not the cross-attention pathway.</p>
+
+<h3 id="prompt-conjecture">4.4 Putting it together</h3>
+
+<p>The four probes tell one story. The code tokens are so quiet that cross-attention averages them into a near-constant bias; training could make them louder but declines, because the codes repeat what the damaged photo already shows; and the pathway itself works. Hence a conjecture:</p>
+
+<div class="callout"><b>Conjecture.</b> A prompt helps a restorer only if it carries information that the damaged image lacks.</div>
+
+<p>Cleaner codes from the same damaged photo fail this by construction. Next, I give the prompt something the damaged photo really does not contain.</p>
+</section>

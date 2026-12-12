@@ -1,0 +1,33 @@
+<section id="benchmarks">
+<h2>8. Beyond one test set</h2>
+
+<p>Everything so far was measured on 500 FFHQ faces with damage made by OSDFace's own recipe, the same recipe used in training. A fine-tune can look good on that set simply because it has seen that exact kind of damage. So I ran official OSDFace, my baseline fine-tune and the 3D-loss model on two more sets. <b>CelebA-Test</b> <a class="cite" href="#ref-celeba">[ref]</a>: 3,000 celebrity faces. I damaged them myself with the training recipe, so these are not the official benchmark files, and numbers are not comparable with published CelebA-Test tables. <b>LFW</b> <a class="cite" href="#ref-lfw">[ref]</a>: 1,711 real low-quality photos from the web. They have no clean originals, so only realism can be scored. FID compares the restored set with CelebA's clean faces for CelebA and with the 70,000 FFHQ faces for LFW.</p>
+
+<table class="results">
+<caption><b>Table ?.</b> Results on CelebA-Test and LFW.</caption>
+<thead>
+<tr><th rowspan="2">Model</th><th colspan="4">CelebA-Test (3,000, self-damaged)</th><th colspan="2">LFW (1,711 real photos)</th></tr>
+<tr><th>LPIPS ↓</th><th>Deg ↓</th><th>MUSIQ ↑</th><th>FID ↓</th><th>MUSIQ ↑</th><th>FID ↓</th></tr>
+</thead>
+<tbody>
+<tr><td>Official OSDFace</td><td>0.3366</td><td>55.84°</td><td>75.64</td><td>17.06</td><td>75.35</td><td>46.12</td></tr>
+<tr><td>Baseline fine-tune</td><td>0.3256</td><td>55.23°</td><td>74.67</td><td>17.52</td><td>73.60</td><td>48.26</td></tr>
+<tr><td>3D-loss model</td><td>0.3253</td><td>55.20°</td><td>74.58</td><td>17.66</td><td>73.33</td><td>47.90</td></tr>
+<tr><td>Fine-tune without anchor term</td><td>0.3239</td><td>55.03°</td><td>74.41</td><td>18.78</td><td>73.17</td><td>47.89</td></tr>
+</tbody>
+</table>
+
+<p>The reading is consistent with FFHQ. On CelebA, both fine-tunes are closer to the true face than official OSDFace: LPIPS about 0.011 lower and identity about 0.6° closer, both significant over 3,000 faces. They pay in realism: about 1 MUSIQ point on CelebA, about 2 points on the real LFW photos, and FID is worse on CelebA (17.06 for OSDFace vs 17.5 and 17.7). On LFW, official OSDFace is the best model on every realism measure, including CLIP-IQA, a second no-reference quality score (0.72 vs 0.69 for both fine-tunes). The 3D loss adds almost nothing on top of the baseline here (55.20° vs 55.23°); as Section 6.5 explained, at an identity error of 55° there is little shape left in the input to preserve.</p>
+
+<p>So my fine-tunes do not beat OSDFace. They sit at a different point on the same faithfulness–realism trade-off <a class="cite" href="#ref-pd">[ref]</a>: a little more like the real person, a little less like a polished photo. Which point is better depends on the use. For a family photo, realism may be what people want; for anything where the identity matters, such as archives or forensics, faithfulness should win. This is why the demo in Section 9 ships both.</p>
+
+<figure><img src="figures/celeba_lfw.jpg" alt="Two CelebA and two LFW faces: damaged input, official OSDFace, baseline fine-tune and 3D-loss model" loading="lazy"><figcaption><b>Fig. ?.</b> Two CelebA-Test faces (self-damaged) and two real LFW photos: input, official OSDFace, baseline fine-tune, 3D-loss model. On LFW there is no clean original to compare with.</figcaption></figure>
+
+<h3 id="benchmarks-anchor">8.1 An informative side result: the anchor term</h3>
+
+<p>All my fine-tunes include an anchor term: a loss that keeps the fine-tuned model's output close to official OSDFace's output on the same input. I added it as a safety rail, so that a small adapter trained for 10k steps could not drift into producing artefacts. To see what it costs, I trained the baseline and the clean-code model of Section 4 again with the anchor weight set to zero.</p>
+
+<p>Without the anchor, the baseline gets closer to the true face on FFHQ: identity −0.38° [−0.45, −0.31] and LPIPS −0.0033, both significant and larger than anything the 3D loss achieved. But realism drops by 0.28 MUSIQ, and on CelebA the anchor-free model has the worst FID of the group (18.78 vs 17.52 for the anchored baseline). The anchor really is what keeps the fine-tunes realistic.</p>
+
+<p>It also does something I did not intend. With the anchor, the fine-tune given OSDFace's own codes and the one given the clean image's codes produced outputs that differ by a mean LPIPS of only 0.004. Without the anchor, the same pair differs by 0.022, more than five times as much. The anchor pulls every fine-tune toward official OSDFace, and official OSDFace ignores its prompt (Section 4), so the anchor quietly teaches each fine-tune to ignore its prompt too. Even freed from it, though, the clean codes did not give better identity than OSDFace's codes (+0.03°, not significant; LPIPS −0.0018), which agrees with the code-information test: the codes have nothing extra to say. In hindsight, any experiment that asks "does the model use its prompt?" should not also reward it for copying a model that does not.</p>
+</section>

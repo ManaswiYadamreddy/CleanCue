@@ -9,6 +9,8 @@ hypothesis failed, and the experiments explain why. Two other changes did make r
 real person: a 3D face-shape training loss, and a per-image timestep rule that needs no retraining. Both are
 now served as a public web demo on a serverless GPU.
 
+- **Project blog (final report):** https://manaswiyadamreddy.github.io/FaceAnchor/ (the full write-up: every
+  experiment, result and figure)
 - **Live demo:** https://manaswiyadamreddy--face-restore.us-east.modal.run (public, no login; the GPU starts
   on the first visit, which takes about a minute)
 - **Earlier project (Stage 1):** https://github.com/ManaswiYadamreddy/CRAFT

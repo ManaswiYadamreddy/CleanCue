@@ -1,0 +1,72 @@
+<section id="timestep">
+<h2>7. A fault in OSDFace: it changes clean faces</h2>
+
+<p>While looking at why identity is lost, I ran a test that I now think every restoration model should be put through: give it a photo that needs no restoration. A faithful restorer handed a clean, sharp face should hand it back essentially unchanged. If it does not, then part of the identity error on damaged inputs is not caused by the damage at all; it is something the model does to every face.</p>
+
+<h3 id="timestep-clean">7.1 The clean-input test</h3>
+
+<p>I fed the 500 clean FFHQ test faces to official OSDFace and scored the outputs against those same clean faces. The best any model built on Stable Diffusion's autoencoder can do is bounded by the autoencoder itself (the VAE, which compresses the image to a latent and decodes it back), so I also passed the clean faces through the VAE encoder and decoder alone. That ceiling is LPIPS 0.037 and an identity angle of 4.6°. Official OSDFace gives LPIPS 0.214 and 16.5°. In one pass it moves the person's identity by almost four times what the autoencoder alone costs.</p>
+
+<p>Worse, the change does not settle. Feeding the output back in as a new input moves identity to 25.7° after the second pass and 33.6° after the third, which is further than OSDFace's error on genuinely damaged faces (32.9°). Meanwhile the realism score barely moves: MUSIQ <a class="cite" href="#ref-musiq">[ref]</a> is 77.4, 77.7 and 77.6 over the three passes. This is exactly why the fault is easy to miss. MUSIQ and FID ask "does this look like a good photo of <em>a</em> face?", and the answer stays yes. Only a metric that compares with the real person notices that it is turning into someone else.</p>
+
+<figure><img src="figures/drift.jpg" alt="A clean face and official OSDFace outputs after one, two and three passes, with identity angle under each" loading="lazy"><figcaption><b>Fig. ?.</b> Two clean FFHQ test faces given to official OSDFace, then its output fed back in, three passes. The number under each image is the identity angle to the original (lower is better). Every output looks like a high-quality photo; the person drifts.</figcaption></figure>
+
+<h3 id="timestep-cause">7.2 The cause: one fixed timestep</h3>
+
+<p>Recall from Section 2 how a one-step diffusion restorer works. OSDFace encodes the input to a latent \(z\), pretends that \(z\) is a noisy sample \(x_t\) at a fixed timestep \(t=399\) (out of 1000), asks the UNet for the noise \(\hat\epsilon\), and removes it in one jump:</p>
+\[
+\hat x_0 = \frac{z - \sqrt{1-\bar\alpha_t}\,\hat\epsilon(z,t)}{\sqrt{\bar\alpha_t}} .
+\]
+<p>The timestep says how much of the input the model is allowed to treat as noise. A small \(t\) means "this is nearly clean, change little"; a large \(t\) means "much of this is noise, redraw it". For a badly damaged face, redrawing is the whole point. For a clean face, \(t=399\) tells the model that a large part of a perfect photo is noise, and it dutifully replaces it with plausible face detail: detail that is realistic but not the person's.</p>
+
+<figure><img src="figures/timestep.svg" alt="Schematic of the one-step update: the input latent is treated as a noisy sample at timestep t; small t keeps more of the input, large t redraws more" loading="lazy"><figcaption><b>Fig. ?.</b> The input latent is treated as \(x_t\) at a chosen \(t\). Small \(t\) keeps more of the input; large \(t\) redraws more. OSDFace always uses \(t=399\); the rule in Section 7.3 picks \(t\) from the input's quality score.</figcaption></figure>
+
+<p>If that explanation is right, lowering \(t\) on clean inputs should help, without retraining. It does. On clean faces, \(t=99\) gives LPIPS 0.089 and 8.6° instead of 0.214 and 16.5°, with MUSIQ about the same (76.7 vs 77.4). Damaged inputs behave the other way: on the training damage, \(t=99\) leaves the damage in place (MUSIQ 25.0) and \(t=299\) is slightly closer to the true face than 399 (LPIPS 0.251 vs 0.255) but clearly less realistic (MUSIQ 70.7 vs 75.5), so \(t\approx399\) is about right for the damage OSDFace was trained on. The same holds for damage levels 2 to 5. The fixed timestep is a sensible choice for the training distribution and a poor one for anything cleaner.</p>
+
+<figure><img src="figures/timestep_clean.jpg" alt="A clean original and official OSDFace outputs at t equal to 399, 299, 199 and 99" loading="lazy"><figcaption><b>Fig. ?.</b> A clean FFHQ test face restored by official OSDFace at \(t=399\) (its trained value), 299, 199 and 99. Lower \(t\) keeps more of the person.</figcaption></figure>
+
+<figure><img src="figures/timestep_sweep.png" alt="LPIPS, identity angle and MUSIQ against timestep for clean faces, the training damage and damage levels 1 to 5" loading="lazy"><figcaption><b>Fig. ?.</b> Official OSDFace on 500 FFHQ test faces at seven input levels (clean, training damage, levels 1 to 5) and \(t\in\{99,199,299,399,499\}\). Clean and mildly damaged faces want a smaller \(t\); heavily damaged faces want about 399.</figcaption></figure>
+
+<p>One alternative explanation was that OSDFace's UNet had learned to ignore \(t\) altogether, since it is only ever trained at 399. I tested that directly by changing only \(t\) and measuring how much the predicted noise changes, relative to its value at 399. For official OSDFace the change is 0.32, 0.15 and 0.14 at \(t=199\), 299 and 499; for the original Stable Diffusion UNet it is 0.47, 0.21 and 0.16. The fine-tuning reduced the sensitivity only partly. The network does respond to \(t\); the problem is that nobody changes it.</p>
+
+<h3 id="timestep-rule">7.3 Choosing the timestep per image</h3>
+
+<p>At test time we do not know whether a photo is clean or damaged, so the fix has to read that from the photo itself. I score the input with MUSIQ, a no-reference quality model (it needs no clean original), and choose \(t\) from that score. Concretely: split the input scores into 5 bins at their quantiles; for each bin, pick the \(t\) among \(\{99,\dots,499\}\) with the lowest mean LPIPS, but only among the \(t\) whose mean output MUSIQ is within 0.5 points of what \(t=399\) gives (a guard so that the rule cannot buy faithfulness by giving up realism). I fitted the rule on half of the faces and tested it on the other half, split by face so that no person appears in both halves, then swapped the halves (2-fold cross-validation).</p>
+
+<p>Both folds learned the same rule: \(t=299\) for inputs in the top quality bin (MUSIQ above about 50.7), \(t=399\) otherwise. The clean-face optimum is \(t=199\), but the top bin also contains mildly damaged photos for which 199 costs too much realism, so the guard settles on 299. Table ? gives the out-of-fold result per input level.</p>
+
+<table class="results">
+<caption><b>Table ?.</b> Per-image timestep rule minus fixed <em>t</em> = 399, out-of-fold, official OSDFace.</caption>
+<thead><tr><th>Input</th><th>Images switched to t=299</th><th>LPIPS (lower is better)</th><th>Deg (lower is better)</th><th>MUSIQ (higher is better)</th></tr></thead>
+<tbody>
+<tr><td>Clean</td><td>99%</td><td>−0.040</td><td>−2.93°</td><td>+0.07</td></tr>
+<tr><td>Training damage</td><td>0%</td><td>−0.0002 (n.s.)</td><td>−0.01° (n.s.)</td><td>−0.001 (n.s.)</td></tr>
+<tr><td>Damage level 1 (mild)</td><td>40%</td><td>−0.013</td><td>−0.98°</td><td>−0.19 (worse)</td></tr>
+<tr><td>Damage levels 2–5</td><td>0%</td><td>0</td><td>0</td><td>0</td></tr>
+<tr><td>All 3,500 inputs together</td><td>20%</td><td>−0.0076</td><td>−0.56°</td><td>−0.017 (worse)</td></tr>
+</tbody>
+</table>
+<p class="table-note">Rule minus fixed \(t=399\), official OSDFace, 500 FFHQ test faces per level; all non-zero entries except the training-damage row are significant (95% paired bootstrap).</p>
+
+<p>On clean faces the error falls by 19% (0.214 to 0.174) and identity moves 2.9° closer, with realism slightly <em>up</em>. On mild damage the rule helps faithfulness and costs 0.19 MUSIQ. Heavier damage is left exactly as it was, by design.</p>
+
+<figure><img src="figures/timestep_rule.png" alt="Change from the per-image timestep rule relative to fixed t=399 for each input level, in LPIPS, identity angle and MUSIQ, with confidence intervals" loading="lazy"><figcaption><b>Fig. ?.</b> Per-image timestep rule minus fixed \(t=399\) for each input level (out-of-fold, 2-fold cross-validation by face), with 95% paired-bootstrap intervals.</figcaption></figure>
+
+<h3 id="timestep-transfer">7.4 Does the rule transfer?</h3>
+
+<p>A rule fitted on one test set can be an overfit to that set. So I refitted it once on all FFHQ test faces (threshold MUSIQ 50.68 → \(t=299\), else 399), froze it, and applied it unchanged to a new dataset and to a different model.</p>
+
+<table class="results">
+<caption><b>Table ?.</b> Transfer check: the rule fitted once on FFHQ, applied unchanged.</caption>
+<thead><tr><th>Applied to</th><th>LPIPS, fixed 399 → rule</th><th>Deg change</th><th>MUSIQ change</th><th>FID, fixed → rule</th></tr></thead>
+<tbody>
+<tr><td>Official OSDFace, CelebA clean (3,000 faces)</td><td>0.235 → 0.193 (−18%)</td><td>−2.84°</td><td>+0.05</td><td>18.8 → 16.3</td></tr>
+<tr><td>Official OSDFace, CelebA mild damage (level 1)</td><td>0.187 → 0.175 (−6%)</td><td>−1.01°</td><td>−0.13 (worse)</td><td>15.6 → 14.8</td></tr>
+<tr><td>Baseline fine-tune, FFHQ clean</td><td>0.185 → 0.151 (−18%)</td><td>−2.37°</td><td>+0.03</td><td>–</td></tr>
+</tbody>
+</table>
+
+<p>The gains carry over almost unchanged. On clean CelebA faces 98% of the images get \(t=299\) and the error drops by the same 18%; even FID <a class="cite" href="#ref-fid">[ref]</a> (lower is better) improves. The rule also works on my baseline fine-tune, which was trained like OSDFace at \(t=399\) and therefore has the same fault (14.9° on clean faces). On the heavier CelebA damage not a single image crossed the threshold, so nothing changed.</p>
+
+<div class="callout"><b>Why it works:</b> the timestep sets how much of the input is redrawn; a high-quality input needs less redrawing, and the input's own quality score tells us which case we are in. <b>When it would not help:</b> damaged inputs, which the rule leaves at 399 by design, so it does nothing for the usual restoration case; mildly damaged photos, where it costs 0.13 to 0.4 MUSIQ; and the 3D-loss model, with which I never tested it, so the deployed demo does not combine them.</div>
+</section>

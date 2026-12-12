@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Faithful One-Step Face Restoration</title>
+<meta name="description" content="Final project report: diagnosing OSDFace, a one-step diffusion face restorer, and making it more faithful to the real person.">
+<meta property="og:title" content="Faithful One-Step Face Restoration">
+<meta property="og:description" content="Why OSDFace ignores its prompt, a 3D face-shape loss, and a training-free timestep fix.">
+<meta property="og:image" content="figures/hero.jpg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Outfit:wght@400;500;600;700&display=swap" rel="stylesheet">
+<script>
+window.MathJax = { tex: { inlineMath: [['\\(','\\)']], displayMath: [['\\[','\\]']] }, svg: { fontCache: 'global' } };
+</script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+<style>
+:root {
+  --text: #1f2328; --muted: #57606a; --faint: #8b949e; --accent: #2b5797; --rule: #e6e8eb;
+  --dark: #363636; --code-bg: #f6f8fa;
+  --box: #f7f7f5; --box-border: #e6e6e3; --box-strong: #f3f3f0; --box-strong-border: #dfdfdb;
+  --head: "Outfit", "Google Sans", "Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  --body: "Noto Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --mono: "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --maxw: 800px; --tocw: 236px; --gap: 56px;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0; color: var(--text); background: #fff;
+  font: 17px/1.72 var(--body);
+  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+}
+a { color: var(--accent); text-decoration: none; }
+article a { text-decoration: underline; text-decoration-color: rgba(43,87,151,.3); text-underline-offset: 2px; text-decoration-thickness: 1px; }
+a:hover { text-decoration: underline; text-decoration-color: currentColor; text-underline-offset: 2px; }
+img { max-width: 100%; height: auto; }
+
+/* ---------- project-page header ---------- */
+.hero { text-align: center; padding: 72px 24px 28px; }
+.hero .venue { font-family: var(--head); font-size: 0.82rem; font-weight: 500; letter-spacing: 0.12em; text-transform: uppercase; color: var(--faint); margin: 0 0 14px; }
+.hero h1 { font-family: var(--head); font-weight: 600; font-size: clamp(2.1rem, 5.2vw, 3.3rem); line-height: 1.12; letter-spacing: -0.015em; margin: 0 auto 16px; max-width: 900px; }
+.hero .subtitle { font-size: clamp(1.02rem, 2.1vw, 1.22rem); color: var(--muted); max-width: 720px; margin: 0 auto 26px; line-height: 1.55; }
+.hero .author { font-family: var(--head); font-size: 1.28rem; font-weight: 500; margin: 0 0 4px; }
+.hero .affil { color: var(--muted); font-size: 0.98rem; margin: 0 0 4px; }
+.hero .meta { color: var(--faint); font-size: 0.88rem; margin: 0 0 24px; }
+.links { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.pill {
+  display: inline-flex; align-items: center; gap: 8px; padding: 9px 20px 9px 16px;
+  background: var(--dark); color: #fff; border-radius: 999px; font-family: var(--head); font-weight: 500; font-size: 1rem; line-height: 1.2;
+  transition: background .15s ease, transform .15s ease;
+}
+.pill:hover { background: #1f1f1f; text-decoration: none; transform: translateY(-1px); }
+.pill:focus-visible { outline: 3px solid #8ab4f8; outline-offset: 2px; }
+.pill svg { width: 18px; height: 18px; fill: currentColor; flex: none; }
+
+/* ---------- layout ---------- */
+.layout { max-width: calc(var(--maxw) + 48px); margin: 0 auto; padding: 8px 24px 96px; }
+.toc-side { display: none; }
+article { min-width: 0; }
+
+/* ---------- typography ---------- */
+h2, h3, h4 { font-family: var(--head); color: #111418; scroll-margin-top: 20px; }
+h2 { font-size: 2rem; font-weight: 600; line-height: 1.25; letter-spacing: -0.01em; text-align: center; margin: 3.2em 0 1.1em; }
+h3 { font-size: 1.36rem; font-weight: 600; line-height: 1.35; margin: 2.2em 0 0.6em; }
+h4 { font-size: 1.1rem; font-weight: 600; margin: 1.8em 0 0.45em; }
+article > section:first-of-type > h2:first-child, .tldr + details.toc + section > h2 { margin-top: 1.6em; }
+p { margin: 0 0 1.1em; }
+ul, ol { padding-left: 1.4em; margin: 0 0 1.1em; }
+li { margin: 0.3em 0; }
+strong, b { font-weight: 600; }
+hr { border: 0; border-top: 1px solid var(--rule); margin: 3em 0; }
+
+/* ---------- figures ---------- */
+figure { margin: 2.2em 0; text-align: center; }
+figure img { border-radius: 10px; display: block; margin: 0 auto; }
+figure.wide { margin-left: -80px; margin-right: -80px; }
+figcaption { font-size: 0.88rem; line-height: 1.6; color: var(--muted); text-align: left; margin: 0.9em auto 0; max-width: var(--maxw); }
+figure.wide figcaption { padding: 0 80px; }
+figcaption b { color: var(--text); }
+
+/* ---------- tables ---------- */
+.table-wrap { overflow-x: auto; margin: 1.8em 0; }
+table { border-collapse: collapse; width: 100%; margin: 1.8em 0; font-size: 0.9rem; line-height: 1.45; }
+.table-wrap table { margin: 0; }
+th, td { padding: 8px 12px; border-bottom: 1px solid var(--rule); text-align: left; vertical-align: top; }
+thead th, table > tr:first-child th, tbody:first-child tr:first-child th { border-top: 1.5px solid #2b3036; border-bottom: 1px solid #2b3036; font-family: var(--head); font-weight: 600; font-size: 0.95em; color: #111418; }
+tbody tr:last-child td, tbody tr:last-child th { border-bottom: 1.5px solid #2b3036; }
+tbody tr:hover td { background: #fafbfc; }
+table.results td, table.results th { font-variant-numeric: tabular-nums lining-nums; }
+table.results .num { text-align: right; white-space: nowrap; }
+table.results th.group { text-align: center; border-bottom: 1px solid #c9ced4; }
+table.results td:first-child { min-width: 9em; }
+table caption { caption-side: bottom; font-size: 0.86rem; color: var(--muted); text-align: left; padding-top: 0.6em; }
+p.table-note { font-size: 0.86rem; line-height: 1.55; color: var(--muted); margin-top: -1.1em; }
+
+/* ---------- callouts ---------- */
+.callout { background: var(--box); border: 1px solid var(--box-border); padding: 16px 22px; margin: 1.8em 0; border-radius: 10px; }
+aside.note { background: var(--box); border: 1px solid var(--box-border); padding: 14px 22px; margin: 1.6em 0; font-size: 0.93rem; border-radius: 10px; color: #3b3f45; }
+.callout strong, .callout b, aside.note strong, aside.note b { color: var(--text); }
+.callout > :last-child, aside.note > :last-child, .tldr > :last-child { margin-bottom: 0; }
+.callout > :first-child, aside.note > :first-child { margin-top: 0; }
+
+/* ---------- TL;DR + inline TOC ---------- */
+.tldr { background: var(--box-strong); border: 1px solid var(--box-strong-border); border-radius: 12px; padding: 24px 30px; margin: 1.4em 0 1.8em; }
+.tldr h2 { text-align: left; margin: 0 0 0.5em; font-size: 1.05rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text); }
+details.toc { border: 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); padding: 12px 2px; margin: 0 0 1em; }
+details.toc summary { cursor: pointer; font-family: var(--head); font-weight: 500; font-size: 0.82rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
+details.toc > ol { margin: 0.8em 0 0.3em; padding-left: 1.4em; font-size: 0.93rem; line-height: 1.55; color: var(--faint); }
+details.toc li { margin: 0.35em 0; }
+details.toc ol ol { margin: 0.2em 0 0.4em; font-size: 0.94em; list-style: none; padding-left: 0.6em; }
+details.toc a { color: var(--muted); text-decoration: none; }
+details.toc a:hover { color: var(--text); }
+
+/* ---------- side TOC (wide screens, built by JS) ---------- */
+@media (min-width: 1280px) {
+  .layout.has-side {
+    max-width: calc(var(--tocw) + var(--gap) + var(--maxw) + var(--gap) + var(--tocw) + 48px);
+    display: grid; grid-template-columns: var(--tocw) minmax(0, var(--maxw)) var(--tocw); column-gap: var(--gap);
+  }
+  .layout.has-side .toc-side { display: block; }
+  .layout.has-side details.toc { display: none; }
+  .toc-side nav { position: sticky; top: 32px; max-height: calc(100vh - 64px); overflow-y: auto; padding: 4px 8px 12px 0; font-size: 0.84rem; line-height: 1.45; }
+  .toc-side .toc-title { font-family: var(--head); font-weight: 500; font-size: 0.74rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--faint); margin: 0 0 12px 14px; }
+  .toc-side ol { list-style: none; margin: 0; padding: 0; }
+  .toc-side li { margin: 0; }
+  .toc-side a { position: relative; display: block; padding: 5px 4px 5px 14px; color: #868c94; text-wrap: pretty; transition: color .12s; }
+  .toc-side a:hover { color: var(--text); text-decoration: none; }
+  .toc-side ol ol { display: none; margin: 1px 0 6px; }
+  .toc-side ol ol a { padding: 3px 4px 3px 26px; font-size: 0.94em; }
+  .toc-side li.open > ol { display: block; }
+  .toc-side a.active { color: var(--text); font-weight: 600; }
+  .toc-side a.active-parent { color: var(--text); font-weight: 500; }
+}
+@media (max-width: 1279px) and (min-width: 980px) {
+  figure.wide { margin-left: -60px; margin-right: -60px; }
+  figure.wide figcaption { padding: 0 60px; }
+}
+@media (max-width: 979px) {
+  figure.wide { margin-left: 0; margin-right: 0; }
+  figure.wide figcaption { padding: 0; }
+}
+
+/* ---------- code, math, references ---------- */
+code { background: var(--code-bg); padding: 0.12em 0.38em; border-radius: 5px; font-size: 0.86em; font-family: var(--mono); }
+pre { background: var(--code-bg); border: 1px solid var(--rule); padding: 16px 20px; border-radius: 10px; overflow-x: auto; font-size: 0.82rem; line-height: 1.55; margin: 1.4em 0; }
+pre code { background: none; padding: 0; font-size: inherit; }
+mjx-container[display="true"] { overflow-x: auto; overflow-y: hidden; padding: 4px 0; }
+ol.references { font-size: 0.88rem; line-height: 1.6; padding-left: 2.2em; color: #3b3f45; }
+ol.references li { margin: 0.45em 0; padding: 2px 6px; border-radius: 6px; }
+ol.references li:target { background: #fff3c4; }
+.cite { white-space: nowrap; }
+article a.cite, article a[href^="#fig"], article a[href^="#tab"] { text-decoration: none; }
+section#references h2 { font-size: 1.6rem; }
+
+footer.site { border-top: 1px solid var(--rule); color: var(--faint); font-size: 0.85rem; text-align: center; padding: 28px 24px 40px; }
+footer.site a { color: var(--muted); }
+
+/* ---------- small screens ---------- */
+@media (max-width: 600px) {
+  body { font-size: 16px; line-height: 1.68; }
+  .hero { padding: 44px 18px 18px; }
+  .layout { padding: 4px 18px 72px; }
+  h2 { font-size: 1.6rem; margin-top: 2.6em; }
+  h3 { font-size: 1.2rem; }
+  .tldr { padding: 18px 20px; }
+  details.toc { padding: 12px 18px; }
+  .pill { padding: 8px 16px 8px 13px; font-size: 0.95rem; }
+  th, td { padding: 6px 8px; }
+  figure img { border-radius: 6px; }
+}
+@media print { .toc-side, details.toc, .links { display: none !important; } }
+</style>
+</head>
+<body>
+<header class="hero">
+  <p class="venue">CS 599 Final Project · Fall 2026</p>
+  <h1>Faithful One-Step Face Restoration</h1>
+  <p class="subtitle">Why OSDFace ignores its prompt, a 3D face-shape loss, and a training-free fix for clean faces</p>
+  <p class="author">Manaswi Yadamreddy</p>
+  <p class="affil">Boston University · CS 599 Deep Visual Generative Models · Fall 2026</p>
+  <p class="meta">December 2026 · {{READING_TIME}} min read</p>
+  <ul class="links">
+    <li><a class="pill" href="https://github.com/ManaswiYadamreddy/FaceAnchor"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>Code</a></li>
+    <li><a class="pill" href="https://manaswiyadamreddy--face-restore.us-east.modal.run"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0a8 8 0 100 16A8 8 0 008 0zM6.2 4.6l5.2 3.1a.35.35 0 010 .6l-5.2 3.1a.35.35 0 01-.53-.3V4.9c0-.27.3-.44.53-.3z"/></svg>Live demo</a></li>
+  </ul>
+</header>
+<div class="layout" id="layout">
+<aside class="toc-side" aria-label="Contents"><nav><p class="toc-title">Contents</p></nav></aside>
+<article>
+{{TLDR}}
+{{TOC}}
+{{BODY}}
+</article>
+</div>
+<footer class="site">Manaswi Yadamreddy · Boston University · CS 599 Deep Visual Generative Models, Fall 2026 · <a href="https://github.com/ManaswiYadamreddy/FaceAnchor">Code</a></footer>
+<script>
+(function () {
+  var details = document.querySelector('details.toc');
+  if (details && window.matchMedia('(max-width: 700px)').matches) details.removeAttribute('open');
+  var layout = document.getElementById('layout');
+  var nav = document.querySelector('.toc-side nav');
+  if (!details || !nav || !('IntersectionObserver' in window)) return;
+  var list = details.querySelector('ol');
+  if (!list) return;
+  nav.appendChild(list.cloneNode(true));
+  layout.classList.add('has-side');
+  var links = Array.prototype.slice.call(nav.querySelectorAll('a[href^="#"]'));
+  var byId = {}, targets = [];
+  links.forEach(function (a) {
+    var id = decodeURIComponent(a.getAttribute('href').slice(1));
+    var el = document.getElementById(id);
+    if (el) { byId[id] = a; targets.push(el); }
+  });
+  var visible = {};
+  function setActive(id) {
+    links.forEach(function (a) { a.classList.remove('active', 'active-parent'); });
+    nav.querySelectorAll('li.open').forEach(function (li) { li.classList.remove('open'); });
+    var a = byId[id]; if (!a) return;
+    a.classList.add('active');
+    var li = a.parentElement;
+    var top = li.parentElement.closest('li');
+    if (top) { top.classList.add('open'); top.querySelector(':scope > a').classList.add('active-parent'); }
+    else li.classList.add('open');
+    var r = a.getBoundingClientRect(), nr = nav.getBoundingClientRect();
+    if (r.top < nr.top + 40 || r.bottom > nr.bottom - 40) nav.scrollTop += r.top - nr.top - nr.height / 3;
+  }
+  function update() {
+    // Active = last target whose top is above 30% of the viewport.
+    var line = window.innerHeight * 0.3, current = null;
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].getBoundingClientRect().top <= line) current = targets[i].id; else break;
+    }
+    setActive(current || (targets[0] && targets[0].id));
+  }
+  var io = new IntersectionObserver(function () { update(); }, { rootMargin: '0px 0px -70% 0px', threshold: [0, 1] });
+  targets.forEach(function (t) { io.observe(t); });
+  var t = 0; window.addEventListener('scroll', function () { if (!t) t = setTimeout(function () { t = 0; update(); }, 60); }, { passive: true });
+  window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

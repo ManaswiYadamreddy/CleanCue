@@ -1,0 +1,30 @@
+<section id="deploy">
+<h2>9. From research code to a public demo</h2>
+
+<p>The last part of the project was to turn the research code into something anyone can try in a browser. I shipped only configurations that were evaluated above, and nothing new. <b>Faithful</b> is the 3D-loss model at the usual \(t=399\), run in bf16 as in training. <b>Realistic</b> is official OSDFace with the per-image timestep rule from Section 7. The rule is not combined with the 3D-loss model, because I never tested that pair. The identity prompt of Section 5 is not offered either, since it needs a clean photo of the person, which a visitor restoring a damaged photo does not have.</p>
+
+<p><b>Hosting.</b> The model needs a GPU for about a third of a second per image and nothing the rest of the time, which is the case serverless GPUs are made for. I used Modal <a class="cite" href="#ref-modal">[ref]</a>: a container with the weights starts on the first request and shuts down after 60 s of idle time, and the monthly free credits cover a class demo. AWS has no free GPU tier. Hugging Face's free ZeroGPU now runs on Blackwell GPUs, for which the PyTorch 2.4 build this code depends on has no kernels. A small CPU function serves the page instantly while the GPU container loads and warms up.</p>
+
+<p><b>The reference check.</b> Moving a model to a new machine, GPU type and serving stack is an easy place to break it silently: a wrong normalisation or seed still produces a plausible face. So the server must reproduce the saved research outputs of 9 reference faces at a PSNR of at least 30 dB on every GPU type before it is used. PyTorch passed 9 of 9 on both an NVIDIA L4 and an A10G (faithful about 48–53 dB; realistic 58–67 dB).</p>
+
+<p><b>Speed.</b> I exported each part (VAE encoder, VAE decoder and both UNets) to ONNX, checked it against PyTorch (largest relative difference 9×10⁻⁵), and built NVIDIA TensorRT <a class="cite" href="#ref-tensorrt">[ref]</a> engines in two profiles. The <em>exact</em> profile keeps the research precision and gained only 3–7%. The <em>fp16</em> profile runs everything in half precision, and I accepted it only behind a stricter gate: every reference face must still match the research output at 35 dB or more, with no NaN or Inf values. It passed with a minimum of 46.4 dB (faithful) and 48.2 dB (realistic), and made both modes 2.3× and 2.5× faster than PyTorch. Most of the saving came from the VAE encoder and decoder, not the UNet.</p>
+
+<table class="results">
+<caption><b>Table ?.</b> Latency per face on one NVIDIA L4.</caption>
+<thead><tr><th>Backend (NVIDIA L4, n = 30)</th><th>Faithful p50 / p95</th><th>Realistic p50 / p95</th></tr></thead>
+<tbody>
+<tr><td>PyTorch</td><td>374 / 379 ms</td><td>442 / 445 ms</td></tr>
+<tr><td>TensorRT, exact (bf16 / fp32)</td><td>348 / 352 ms</td><td>427 / 434 ms</td></tr>
+<tr><td>TensorRT fp16, behind the 35 dB gate</td><td><b>166 / 171 ms</b></td><td><b>180 / 183 ms</b></td></tr>
+</tbody>
+</table>
+<p class="table-note">Model time per 512×512 face, face alignment off; realistic includes the MUSIQ score that picks the timestep. p50/p95 = median and 95th-percentile latency.</p>
+
+<figure><img src="figures/latency.png" alt="Median latency on an L4 for PyTorch, TensorRT exact and TensorRT fp16 in both modes" loading="lazy"><figcaption><b>Fig. ?.</b> Median latency per face on one NVIDIA L4 for the two shipped modes.</figcaption></figure>
+
+<p><b>Load test.</b> Over the internet (Modal assigned an A10G running the exact engines, never an L4 during the test), a cold start took 34 to 77 s from zero to the first result. Warm requests took 532 ms end to end at the median, of which only 203 ms were on the GPU; the rest is network round trips, upload, PNG encoding and download. With concurrent clients that overhead overlaps with the next request's GPU time, so throughput rises from 1.8 to about 4.6 images per second and then flattens, as expected for one container serving one request at a time. At full use the GPU cost is about $0.06 per 1,000 images on the A10G. For a demo with occasional visitors, the real cost is the cold start and the 60 s idle tail: one image per visit costs about 500 times more per image than steady use.</p>
+
+<p><b>One engineering lesson.</b> The load test showed that the first request on each new server worker thread was about twice as slow (415 ms instead of 203 ms on the A10G; 1.65 s on a PyTorch A10), because the warm-up had run on a different thread and each new thread paid its own GPU setup cost. Running the model load, the warm-up and every restore on one dedicated GPU thread fixed it: on a fresh container the first request then took 251 ms, the same as the rest.</p>
+
+<figure><img src="figures/demo.jpg" alt="Screenshot of the public demo page with a damaged face and the faithful and realistic restorations" loading="lazy"><figcaption><b>Fig. ?.</b> The public demo page: upload a photo, the face is detected, aligned, restored in the chosen mode and pasted back.</figcaption></figure>
+</section>

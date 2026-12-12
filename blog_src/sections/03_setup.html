@@ -1,0 +1,69 @@
+<section id="setup">
+<h2>3. Experimental setup</h2>
+
+<p>Every model in this post is trained and scored the same way; models differ only in the prompt codes (Proposal 1) or one extra loss term (Proposal 2).</p>
+
+<h3 id="setup-data">3.1 Data and damage</h3>
+
+<p>I train and test on FFHQ <a class="cite" href="#ref-ffhq">[21]</a>, a dataset of high-quality, aligned face portraits, at 512&times;512. I use 10,000 faces for fine-tuning and 500 different, held-out faces as the test set. (Official OSDFace was itself trained on FFHQ, so these 500 faces may not be unseen for it; this affects every model built on it alike.)</p>
+
+<p>Each clean face \(x\) is paired with a damaged version \(y\) made with the two-stage degradation recipe from WaveFace that OSDFace uses (my data was generated with the earlier CRAFT project's implementation of it <a class="cite" href="#ref-craft">[28]</a>): blur with a Gaussian of standard deviation \(\sigma\), downscale by a factor \(s\), add Gaussian noise of standard deviation \(\delta\), JPEG-compress at quality \(q\), and upscale back to 512&times;512:</p>
+\[ y = \Big[\big((x \otimes k_\sigma)\!\downarrow_s + \, n_\delta\big)_{\mathrm{JPEG}_q}\Big]\!\uparrow_s , \]
+<p>with \(\sigma \in [0.1, 10]\), \(s \in [0.8, 16]\), \(\delta \in [0, 15]\) (on a 0&ndash;255 scale) and \(q \in [40, 95]\) drawn uniformly, and the whole chain applied twice. I call this random mix of mild and severe damage the <em>training damage</em>.</p>
+
+<p>To see how results depend on how much information the input still carries, I also made five fixed <em>damage levels</em> of the same 500 test faces (Table ?, {{fig:degradation}}), using the same chain applied once with fixed parameters.</p>
+
+<table class="results">
+<caption><b>Table ?.</b> Damage levels used for the severity analyses. The last column is the identity angle (defined below) between the damaged input itself and the clean original, averaged over the 500 test faces.</caption>
+<thead><tr><th>Input</th><th>Blur \(\sigma\) (px)</th><th>Downscale</th><th>Noise std (0&ndash;255)</th><th>JPEG quality</th><th>Input identity angle</th></tr></thead>
+<tbody>
+<tr><td>Training damage</td><td>0.1&ndash;10</td><td>0.8&ndash;16&times;</td><td>0&ndash;15</td><td>40&ndash;95</td><td>45.1&deg;</td></tr>
+<tr><td>Level 1 (mild)</td><td>1</td><td>2&times;</td><td>3</td><td>90</td><td>3.1&deg;</td></tr>
+<tr><td>Level 2</td><td>2</td><td>4&times;</td><td>8</td><td>70</td><td>17.0&deg;</td></tr>
+<tr><td>Level 3</td><td>4</td><td>8&times;</td><td>12</td><td>50</td><td>47.4&deg;</td></tr>
+<tr><td>Level 4</td><td>6</td><td>12&times;</td><td>18</td><td>40</td><td>68.0&deg;</td></tr>
+<tr><td>Level 5 (severe)</td><td>8</td><td>16&times;</td><td>25</td><td>30</td><td>78.3&deg;</td></tr>
+</tbody>
+</table>
+
+<figure><img src="figures/degradation.jpg" alt="One FFHQ face: clean, training damage, and damage levels 1 to 5" loading="lazy"><figcaption><b>Fig. ?.</b> One test face: the clean original, the training damage, and damage levels 1 (mild) to 5 (severe).</figcaption></figure>
+
+<p>Two further test sets check whether results carry over beyond FFHQ. <b>CelebA-Test</b> <a class="cite" href="#ref-celeba">[22]</a>: 3,000 celebrity faces with clean originals; the damaged versions are my own synthetic ones, not the official benchmark files, so numbers are not comparable with published tables. <b>LFW</b> <a class="cite" href="#ref-lfw">[23]</a>: 1,711 real low-quality web photos with no clean originals, so only realism can be scored there.</p>
+
+<h3 id="setup-training">3.2 One training recipe for every model</h3>
+
+<p>All my models start from official OSDFace with its weights frozen and train two small parts ({{fig:training}}): a new LoRA of rank 16 on the query, key, value and output projections of the UNet's 128 attention layers (3.3 M parameters), and the prompt projection, retrained, with a new learned position vector for each token (0.4 M + 0.26 M). My fine-tunes use one prompt token per patch of the 16&times;16 grid (256 tokens) instead of OSDFace's 77 selected codes; the learned positions tell the UNet which patch each token came from. In total about 4 M parameters are trained, 0.4% of the 0.98 B-parameter model.</p>
+
+<figure><img src="figures/training.svg" alt="Training setup: trained parts in green, frozen official OSDFace parts in grey, and the loss terms with their weights" loading="lazy"><figcaption><b>Fig. ?.</b> The training recipe shared by every model. Green parts are trained, grey parts are official OSDFace and frozen. Proposal 1 changes only the codes; Proposal 2 adds only the 3D loss.</figcaption></figure>
+
+<p>Let \(\hat x\) be the restored face, \(x\) the clean original, \(\hat z_0\) the one-step latent and \(z_0^{\text{OSD}}\) the latent official OSDFace produces for the same input. The training loss is</p>
+\[ \mathcal{L} = \underbrace{\|\hat x - x\|^2}_{\text{pixels}} + \underbrace{\mathrm{DISTS}(\hat x, x)}_{\text{structure and texture}} + 0.1\,\underbrace{\big(1 - \cos(\phi(\hat x), \phi(x))\big)}_{\mathcal{L}_{id}} + \underbrace{\|\hat z_0 - z_0^{\text{OSD}}\|^2}_{\mathcal{L}_{anchor}} \;\big(+\, \lambda\,\mathcal{L}_{3D}\big). \]
+<p>The pixel term is a mean squared error on images scaled to [&minus;1, 1]. DISTS <a class="cite" href="#ref-dists">[18]</a> compares deep-network features for structure and texture; I apply it to the images and to their edge maps (Sobel filter). \(\phi\) is a frozen ArcFace face-recognition network <a class="cite" href="#ref-arcface">[16]</a> (ResNet-18) that maps a face to an identity vector. The <em>anchor term</em> keeps the model close to official OSDFace's output for the same input, so the fine-tune cannot drift far from a strong starting point. \(\mathcal{L}_{3D}\) is the Proposal 2 term, described in Section 6; \(\lambda = 0\) for all other models.</p>
+
+<p>Optimisation is identical for every model: AdamW, learning rate \(5\times10^{-5}\) with 200 warm-up steps and a cosine decay, no weight decay, gradient clipping at 1.0, bf16 mixed precision, batch size 2, 10,000 steps (two passes over the 10,000 training faces, no augmentation). One run takes 1&ndash;2 hours on one GPU. At test time every model restores in a single UNet pass at \(t = 399\), like OSDFace.</p>
+
+<h3 id="setup-metrics">3.3 Metrics</h3>
+
+<table class="results">
+<caption><b>Table ?.</b> How an output is scored.</caption>
+<thead><tr><th>Metric</th><th>What it measures and how</th><th>Better</th></tr></thead>
+<tbody>
+<tr><td>LPIPS <a class="cite" href="#ref-lpips">[17]</a></td><td>How different the output looks from the true face: distance between deep (AlexNet) features of the two images; 0 = identical</td><td>lower &darr;</td></tr>
+<tr><td>DISTS <a class="cite" href="#ref-dists">[18]</a></td><td>Structure and texture difference to the true face, from deep features</td><td>lower &darr;</td></tr>
+<tr><td>Deg (identity angle)</td><td>Is it the same person? \(\mathrm{Deg} = \arccos\big(\cos(\phi(\hat x), \phi(x))\big)\) between ArcFace identity vectors of output and true face, in degrees</td><td>lower &darr;</td></tr>
+<tr><td>LMD</td><td>Landmark distance: mean pixel distance between 68 facial landmarks detected on the output and on the true face</td><td>lower &darr;</td></tr>
+<tr><td>MUSIQ <a class="cite" href="#ref-musiq">[19]</a></td><td>Realism of one image: a 0&ndash;100 score from a network trained on human quality ratings (KonIQ-10k); needs no true face</td><td>higher &uarr;</td></tr>
+<tr><td>FID <a class="cite" href="#ref-fid">[20]</a></td><td>Realism of a whole set: Fr&eacute;chet distance between Inception-network feature statistics of all outputs and of a set of real faces. Used only on CelebA and LFW; 500 images are too few</td><td>lower &darr;</td></tr>
+</tbody>
+</table>
+
+<p>The first four need the clean original and measure faithfulness; MUSIQ and FID measure realism. One caveat: the ArcFace network behind Deg is the same kind of network as the identity loss in training, so Deg is not fully independent of what the models optimise. Where this matters (Section 5) I also report a second identity measure based on the 3D face network.</p>
+
+<h3 id="setup-stats">3.4 Significance and the chance level</h3>
+
+<p>Because every model restores the same 500 test faces, I compare two models with a <em>paired bootstrap</em>: take the per-face differences in a metric, resample the 500 faces with replacement 10,000 times, and read off the 2.5th and 97.5th percentiles of the mean difference. I call a difference <em>significant</em> when this 95% confidence interval excludes zero.</p>
+
+<p>Significance alone is not enough here. With 500 paired faces, tiny but consistent differences are "significant", including differences caused only by training randomness. So I also measure a <em>chance level</em>: the gap between two training runs of the same baseline model with different random seeds (and, as it happened, on two different GPU types). Between those two runs, identity differs by 0.002&deg;, LPIPS by about 0.0001, landmark distance by 0.004 px and MUSIQ by about 0.045, and that MUSIQ gap is itself "significant". A result is only interesting if it is clearly larger than these numbers.</p>
+
+<div class="callout"><b>A decision rule fixed in advance.</b> Before running Proposal 1, I wrote down when I would continue with it: the best-case model, prompted with codes taken from the clean original, must beat both the baseline fine-tune and a fixed-prompt fine-tune on at least two of LPIPS, Deg and LMD, with confidence intervals excluding zero, and must not be clearly worse on MUSIQ. Only then would a predictor for clean codes be worth building, since a real system never sees the clean original.</div>
+</section>

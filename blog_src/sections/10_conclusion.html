@@ -1,0 +1,34 @@
+<section id="conclusion">
+<h2>10. What I learned</h2>
+
+<p>I set out to make a one-step diffusion face restorer more faithful by giving it a better prompt. That did not work. Finding out why turned into the main result. Here are the lessons I would carry to the next project.</p>
+
+<h3 id="conclusion-lessons">10.1 Lessons</h3>
+<ul>
+<li><b>Check that the model uses an input before improving that input.</b> A ten-minute test, swapping the prompts between faces, would have shown before any training that OSDFace barely listens to its codes. Ablating an input (zeroing it, shuffling it, swapping it) should come before engineering it.</li>
+<li><b>Conditioning helps only with new information.</b> The codes failed and the identity tokens worked for the same reason. The UNet already sees the damaged photo, so a prompt computed from that same photo has little to add, however clean its vocabulary. The conditioning has to carry something the image lacks.</li>
+<li><b>Isolate the variable a check measures.</b> My early check that clean-face codes are "+1.45 dB better" passed, but it measured the codes and their decoder together. A decoder-independent test reversed the conclusion.</li>
+<li><b>Measure the chance level, not just significance.</b> With 500 paired faces, a 0.05-point MUSIQ gap between two identical training runs is "significant". Comparing every effect with the seed-to-seed gap is what separated the 3D loss (about 100&times; the gap) from noise.</li>
+<li><b>Test the trivial input.</b> Feeding a clean face to a restorer is the cheapest test there is, and it exposed the largest effect in this project: 16.5&deg; of identity drift, which realism metrics cannot see.</li>
+<li><b>Training-free fixes can beat retraining.</b> Choosing the timestep per image moved identity on clean faces by 2.9&deg;. That is more than ten times the gain from the 3D loss (0.22°), though it applies to clean and mildly damaged inputs only.</li>
+</ul>
+
+<h3 id="conclusion-limits">10.2 Limitations</h3>
+<ul>
+<li>The gains from the 3D loss and the identity prompt are small: tenths of a degree out of an identity angle of about 31&deg;. Both are significant and replicated, but neither is visible on a typical face.</li>
+<li>My fine-tunes trade realism for faithfulness. They lose 1&ndash;2 MUSIQ points against official OSDFace on CelebA and on real LFW photos, and they do not beat it on both axes at once.</li>
+<li>The identity prompt needs a clean photo of the person. In my tests that photo was the ground truth itself, the most favourable case.</li>
+<li>The timestep rule helps only good inputs. It leaves damaged ones at <em>t</em> = 399, and on mild damage it costs 0.1&ndash;0.4 MUSIQ. I never tested it with the 3D-loss model.</li>
+<li>Most fine-tunes were trained once (seed 0); only the main comparison was replicated. Some comparisons crossed GPU types. CelebA damage is my own synthetic version, so the numbers are not comparable with published CelebA-Test tables.</li>
+<li>Deg uses the same kind of ArcFace network as the training loss. A second, 3D-based identity measure agrees where I report it, but no human study was run.</li>
+</ul>
+
+<h3 id="conclusion-future">10.3 What I would try next</h3>
+<ul>
+<li><b>Information-bearing prompts without an oracle.</b> Reference-based restoration (a different photo of the same person, not the ground truth) is the realistic version of the identity-prompt result.</li>
+<li><b>Training across timesteps.</b> Fine-tune at several <em>t</em> so that one model handles clean, mild and severe inputs, rather than fixing <em>t</em> after the fact.</li>
+<li><b>Losses that leave the anchor behind.</b> The anchor term keeps outputs realistic, but it also pulls every fine-tune toward the prompt-ignoring original. A realism term that does not copy OSDFace (for example a discriminator) may let faithfulness gains grow without the MUSIQ cost.</li>
+</ul>
+
+<p>Thanks to the course staff of CS 599 for feedback on the proposals and the presentation, and to the authors of OSDFace for releasing their weights.</p>
+</section>

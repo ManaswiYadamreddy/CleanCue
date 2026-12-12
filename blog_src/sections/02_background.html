@@ -1,0 +1,62 @@
+<section id="background">
+<h2>2. Background</h2>
+
+<p>This section collects the pieces needed to read the rest of the post: what a diffusion model computes, how Stable Diffusion feeds a prompt into its network, what LoRA and codebooks are, and how OSDFace combines them into a one-step face restorer.</p>
+
+<h3 id="background-diffusion">2.1 Diffusion models in one paragraph</h3>
+
+<p>A diffusion model <a class="cite" href="#ref-ddpm">[4]</a> learns to undo a fixed noising process. Starting from a clean sample \(x_0\), the <em>forward process</em> mixes in Gaussian noise over timesteps \(t = 1, \dots, T\) (here \(T = 1000\)). Thanks to the Gaussian form, the noisy version at any timestep can be written in closed form:</p>
+\[ x_t = \sqrt{\bar\alpha_t}\, x_0 + \sqrt{1-\bar\alpha_t}\,\epsilon, \qquad \epsilon \sim \mathcal{N}(0, I), \]
+<p>where \(\bar\alpha_t\) is a fixed schedule that falls from close to 1 (almost clean) at small \(t\) to close to 0 (almost pure noise) at \(t = T\). A network \(\epsilon_\theta(x_t, t)\) is trained to predict the noise that was added, with the simple loss \(\|\epsilon - \epsilon_\theta(x_t, t)\|^2\). This is called <em>&epsilon;-prediction</em>. Sampling normally runs the network many times, removing a little noise at each step. But the forward equation can also be inverted in one shot: given the predicted noise \(\hat\epsilon = \epsilon_\theta(x_t, t)\), the model's current guess of the clean sample is</p>
+\[ \hat x_0 = \frac{x_t - \sqrt{1-\bar\alpha_t}\,\hat\epsilon}{\sqrt{\bar\alpha_t}}. \]
+<p>One-step restoration methods use exactly this formula: they treat the (encoded) damaged image as if it were \(x_t\) at some chosen \(t\), run the network once, and return \(\hat x_0\). The choice of \(t\) matters. A small \(t\) tells the model "this input is almost clean, change little"; a large \(t\) tells it "this input is very noisy, redraw a lot". I come back to this in Section 7.</p>
+
+<h3 id="background-ldm">2.2 Latent diffusion and Stable Diffusion</h3>
+
+<p>Running diffusion directly on 512&times;512 pixel images is expensive. <em>Latent diffusion</em> <a class="cite" href="#ref-ldm">[3]</a>, the design behind Stable Diffusion, first compresses the image with a variational autoencoder (VAE). The VAE encoder maps a 512&times;512&times;3 image to a 64&times;64&times;4 <em>latent</em> (a compressed image), the diffusion model works entirely on latents, and the VAE decoder maps the final latent back to pixels. The denoising network is a <em>UNet</em>: a convolutional encoder&ndash;decoder with skip connections, interleaved with transformer blocks.</p>
+
+<p>The prompt enters the UNet through <em>cross-attention</em>. In each cross-attention layer the image features provide the queries \(Q\), and the prompt tokens provide the keys \(K\) and values \(V\) (each is a learned linear map of the features or tokens):</p>
+\[ \mathrm{Attention}(Q, K, V) = \mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d}}\right) V, \]
+<p>where \(d\) is the key dimension. Each image location computes a weight for every prompt token and takes the weighted average of their values. In Stable Diffusion 2.1 the prompt is a sequence of 77 text tokens from a CLIP text encoder <a class="cite" href="#ref-clip">[24]</a>, each a 1024-dimensional vector. Two consequences matter later. First, the prompt can only influence the image through these layers. Second, if all keys are tiny, every score \(QK^\top/\sqrt d\) is close to zero, the softmax becomes uniform, and each layer simply averages the values: the prompt then acts like a constant offset rather than a selective signal.</p>
+
+<h3 id="background-lora">2.3 LoRA</h3>
+
+<p>Fine-tuning all of Stable Diffusion's roughly one billion parameters is costly and easy to overfit. <em>LoRA</em> (low-rank adaptation) <a class="cite" href="#ref-lora">[5]</a> freezes each pretrained weight matrix \(W \in \mathbb{R}^{d_\text{out}\times d_\text{in}}\) and learns a low-rank correction:</p>
+\[ W' = W + \frac{\alpha}{r} B A, \qquad B \in \mathbb{R}^{d_\text{out}\times r},\; A \in \mathbb{R}^{r\times d_\text{in}},\; r \ll \min(d_\text{in}, d_\text{out}). \]
+<p>\(B\) starts at zero, so training begins from the pretrained model exactly. With rank \(r = 16\) on the attention projections, a LoRA adds only a few million parameters. OSDFace itself is a LoRA on Stable Diffusion 2.1, and all my models add a second, new LoRA on top of it.</p>
+
+<h3 id="background-vq">2.4 Codebooks for faces</h3>
+
+<p>A <em>vector-quantised (VQ) codebook</em> <a class="cite" href="#ref-vqgan">[6]</a> is a learned dictionary of \(K\) vectors \(\{e_1, \dots, e_K\}\). An encoder turns an image into a grid of feature vectors \(z_{ij}\), one per patch, and each is replaced by its nearest dictionary entry:</p>
+\[ k_{ij} = \arg\min_{k} \|z_{ij} - e_k\|_2, \qquad \hat z_{ij} = e_{k_{ij}}. \]
+<p>The integer \(k_{ij}\) is the patch's <em>code</em>. A decoder rebuilds the image from the quantised grid. For faces this is a powerful prior: if the codebook is learned on clean, high-quality faces, every entry is a piece of a clean face, so restoration becomes "predict which clean entries this damaged face needs, then decode them". VQFR <a class="cite" href="#ref-vqfr">[9]</a>, RestoreFormer <a class="cite" href="#ref-restoreformer">[8]</a>, CodeFormer <a class="cite" href="#ref-codeformer">[7]</a> and DAEFR <a class="cite" href="#ref-daefr">[10]</a> all follow variants of this idea; DAEFR, for example, learns one codebook on clean faces and one on damaged faces and associates the two.</p>
+
+<h3 id="background-osdface">2.5 How OSDFace works</h3>
+
+<p>OSDFace <a class="cite" href="#ref-osdface">[1]</a> combines these pieces ({{fig:pipeline}}). The damaged 512&times;512 face goes down two paths.</p>
+<ul>
+<li><b>Image path.</b> The VAE encoder turns it into a 64&times;64&times;4 latent \(z\). The UNet (Stable Diffusion 2.1 with OSDFace's LoRA merged in) treats \(z\) as a noisy latent \(x_t\) at a <em>fixed</em> timestep \(t = 399\), predicts the noise once, and the one-step formula above gives \(\hat x_0\). The VAE decoder turns \(\hat x_0\) into the restored face.</li>
+<li><b>Prompt path.</b> A codebook encoder (a CNN, about 29 M parameters, learned on <em>damaged</em> faces) splits the image into a 16&times;16 grid of patches and snaps each to its nearest entry in a 1,024-entry codebook. OSDFace keeps 77 distinct codes, chosen in order of how closely their patches matched, to fill the 77 token slots that text would normally occupy. A small projection (a 2-layer MLP, 512 &rarr; 1024, about 0.4 M parameters) turns each code vector into a prompt token, and the tokens enter the UNet through cross-attention in place of CLIP text.</li>
+</ul>
+
+<figure><img src="figures/pipeline.svg" alt="OSDFace pipeline: damaged face to VAE encoder, UNet at t=399, VAE decoder; codebook encoder to 77 codes to projection to cross-attention; marks where the two proposals plug in" loading="lazy"><figcaption><b>Fig. ?.</b> How OSDFace restores a face in one step, and where my two proposals plug in. Proposal 1 swaps the codebook (codes from a dictionary learned on clean faces); Proposal 2 adds a 3D face-shape loss that compares the restored and clean face during training only, so it costs nothing at restoration time.</figcaption></figure>
+
+<p>According to the OSDFace paper, the codebook module is its "visual representation embedder", and the model is trained with a face-identity loss computed by a face-recognition network together with a GAN-style discriminator that pushes outputs toward the distribution of real faces. I did not retrain OSDFace itself; I used the official released weights as the starting point and as the main comparison.</p>
+
+<p>Two features of this design shape everything that follows. The prompt is the only place where the codebook's knowledge can enter the UNet, so Proposal 1 is really a bet that the UNet listens to its prompt. And the timestep is the same \(t = 399\) for every image, whether the input is a severely damaged thumbnail or an already-sharp photo.</p>
+
+<h3 id="background-related">2.6 Related work</h3>
+
+<p>Table ? places this project among the closest lines of work. Multi-step diffusion restorers guide a pretrained diffusion model with the damaged image over many steps; one-step methods distil or fine-tune the model so a single pass suffices. Codebook methods are the source of Proposal 1, and 3D face models the source of Proposal 2. I do not claim the 3D loss is new: 3D face priors have been used for restoration before, for example by SGPN <a class="cite" href="#ref-sgpn">[15]</a>. What I add is a controlled test of such a loss on OSDFace, with a measured chance level.</p>
+
+<table class="results">
+<caption><b>Table ?.</b> Position in the literature.</caption>
+<thead><tr><th>Group</th><th>Works</th><th>Their method</th><th>How this project differs</th></tr></thead>
+<tbody>
+<tr><td>One-step diffusion restoration</td><td>OSDFace <a class="cite" href="#ref-osdface">[1]</a>, OSEDiff <a class="cite" href="#ref-osediff">[2]</a></td><td>Adapt Stable Diffusion to restore in one step with LoRA fine-tuning; OSDFace adds a codebook prompt</td><td>Same speed; tests whether a cleaner prompt or a 3D-shape loss makes it more faithful</td></tr>
+<tr><td>Multi-step diffusion restoration</td><td>PGDiff <a class="cite" href="#ref-pgdiff">[13]</a>, DifFace <a class="cite" href="#ref-difface">[12]</a>, DiffBIR <a class="cite" href="#ref-diffbir">[11]</a></td><td>Guide a diffusion model with the damaged image over 50&ndash;1000 steps</td><td>One step, much faster</td></tr>
+<tr><td>Clean-face codebooks</td><td>VQFR <a class="cite" href="#ref-vqfr">[9]</a>, RestoreFormer <a class="cite" href="#ref-restoreformer">[8]</a>, CodeFormer <a class="cite" href="#ref-codeformer">[7]</a>, DAEFR <a class="cite" href="#ref-daefr">[10]</a></td><td>Learn a dictionary of face patches on clean faces, predict the entries a damaged face needs, decode them</td><td>The codes become a diffusion prompt instead of being decoded, and I test whether the model uses them</td></tr>
+<tr><td>3D face models</td><td>D3DFR <a class="cite" href="#ref-d3dfr">[14]</a>, SGPN <a class="cite" href="#ref-sgpn">[15]</a></td><td>Estimate a 3D face model's shape coefficients from a photo; feed them to a restorer as an extra input (SGPN)</td><td>A training loss on OSDFace only, so no extra cost at restoration time</td></tr>
+</tbody>
+</table>
+</section>

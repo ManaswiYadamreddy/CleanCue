@@ -1,0 +1,76 @@
+<section id="loss3d">
+<h2>6. Proposal 2: a 3D face-shape loss</h2>
+
+<p>Proposal 1 tried to change what the model is <em>told</em>. Proposal 2 changes what the model is <em>graded on</em>. The training loss that all my fine-tunes share is a pixel term (mean squared error), a perceptual term (DISTS <a class="cite" href="#ref-dists">[ref]</a>), a small face-recognition term and the anchor term. None of them looks directly at the geometry of the face. A jaw a few pixels too wide changes a thin band of pixels in a 512×512 image, so pixel and perceptual losses spend most of their budget on texture, skin and hair. My reading is that this is why restored faces can look sharp yet resemble a cousin of the person: the dominant losses barely notice a change of shape.</p>
+
+<p>So I added a term that does notice. The idea is not new: shape priors from a 3D face model have been used for blind face restoration before, for example by SGPN <a class="cite" href="#ref-sgpn">[ref]</a>. My question was whether it helps a strong one-step diffusion restorer, and at what price.</p>
+
+<h3 id="loss3d-d3dfr">6.1 Measuring face shape with a frozen 3D regressor</h3>
+
+<p>D3DFR <a class="cite" href="#ref-d3dfr">[ref]</a> is a ResNet-50 that looks at a 224×224 face crop and predicts the coefficients of a 3D morphable face model: a linear model in which a face mesh is an average face plus a weighted sum of shape directions and expression directions. I use two parts of its output: 80 <em>identity</em> (shape) coefficients \(s\) and 64 <em>expression</em> coefficients \(x\). Nothing is rendered, so the face model itself is not needed. The network is frozen; gradients flow through it into the restored image and on to the trainable LoRA and prompt parameters.</p>
+
+<p>D3DFR normally aligns each face with its own landmark detector. Every training and test image here is already an FFHQ-aligned 512×512 crop <a class="cite" href="#ref-ffhq">[ref]</a>, so I computed D3DFR's alignment once from the FFHQ template and apply the same fixed crop (resize to 258, cut out 224×224) to both the restored face and the clean ground truth. Sharing one transform matters: if the output's jaw drifts, a per-image alignment could partly "follow" the drift and hide it, while a fixed crop leaves it visible in the coefficients.</p>
+
+<p>Before training anything I ran four checks on 64 FFHQ test faces. (1) Ground truth against itself gives a loss of 2×10⁻⁷, as it should. (2) Warping the jaw outward by 4%, 8% and 16% raises the median loss to 0.0008, 0.0031 and 0.0113, and the loss rose for every one of the 64 faces at every strength. (3) The fixed crop gives almost the same coefficients as D3DFR's own per-image alignment: median cosine similarity 0.983 for identity and 0.991 for expression. (4) The cost is about 126 ms and 1.2 GB of extra GPU memory per training step at batch size 2.</p>
+
+<p>One number from these checks deserves a second look. A 16% jaw warp, which is a large and obvious distortion, gives a loss of only 0.011, while real restored faces sit around 0.2 against their ground truth. Part of that gap is real shape error the loss can push down; part is probably noise: the cosine on 64 expression numbers is unstable for near-neutral faces, whose expression vector is small. I fixed the distance in advance rather than tuning it.</p>
+
+<h3 id="loss3d-loss">6.2 The loss and how strong to make it</h3>
+
+<p>With \(s,x\) the coefficients of the ground truth and \(\hat s,\hat x\) those of the restored face, the new term is</p>
+\[
+\mathcal{L}_{3D} = \big(1-\cos(s,\hat s)\big) + \big(1-\cos(x,\hat x)\big),
+\qquad
+\mathcal{L} = \mathcal{L}_{\text{base}} + \lambda\,\mathcal{L}_{3D},
+\]
+<p>averaged over the batch, where \(\mathcal{L}_{\text{base}}\) is the shared training loss from Section 3. Everything else is unchanged, and the 3D network is used only in training, so inference costs the same.</p>
+
+<p>Rather than spend many 2-hour runs on trial and error, I set \(\lambda\) from a gradient-ratio check. On 20 training batches I measured \(r = \lVert\nabla\mathcal{L}_{3D}\rVert / \lVert\nabla\mathcal{L}_{\text{base}}\rVert\) over all trainable parameters. The share of the update that comes from the new term is then roughly \(\lambda r\), and I wanted it between 10% and 50%: big enough to matter, small enough not to take over. The median ratio was 1.34 at initialisation and 1.66 at the end of the baseline's training, which puts \(\lambda\) between about 0.06 and 0.30. I trained two models: \(\lambda=0.1\) (about a 17% share) and \(\lambda=0.3\) (about 50%). Below, "3D-loss model" means \(\lambda=0.3\).</p>
+
+<h3 id="loss3d-results">6.3 Results</h3>
+
+<p>Table ? compares the 3D-loss model with the baseline fine-tune on the 500 FFHQ test faces with the training damage. The last column is the chance level from Section 3: the mean difference between two training runs of the same baseline with different seeds.</p>
+
+<table class="results">
+<caption><b>Table ?.</b> 3D-loss model (λ = 0.3) against the baseline fine-tune, 500 FFHQ test faces with the training damage; 95% paired-bootstrap intervals.</caption>
+<thead><tr><th>Metric</th><th>Baseline fine-tune</th><th>3D-loss model</th><th>Change [95% CI]</th><th>Chance (seed gap)</th></tr></thead>
+<tbody>
+<tr><td>Identity angle, Deg (lower is better)</td><td>31.62°</td><td>31.40°</td><td>−0.22° [−0.26, −0.19], better</td><td>0.002°</td></tr>
+<tr><td>Landmark error, LMD px (lower is better)</td><td>4.67</td><td>5.49</td><td>+0.82 [−0.01, +2.16], n.s.</td><td>0.004</td></tr>
+<tr><td>Realism, MUSIQ (higher is better)</td><td>74.28</td><td>74.12</td><td>−0.16 [−0.18, −0.14], worse</td><td>0.045</td></tr>
+<tr><td>LPIPS (lower is better)</td><td>0.2408</td><td>0.2404</td><td>−0.0004 [−0.0005, −0.0003], better</td><td>0.0001</td></tr>
+</tbody>
+</table>
+
+<p>The identity angle drops by 0.22°. In absolute terms that is small (the faces are still about 31° away from the true identity), but it is about 100 times the gap between two baseline seeds, whose own interval is [−0.016, +0.012]. Two further checks make me believe it is real rather than lucky:</p>
+<ul>
+<li><b>Replication.</b> A second pair of runs with seed 1 gives −0.223° [−0.260, −0.187]: the same size to the third decimal.</li>
+<li><b>Dose response.</b> \(\lambda=0.1\) gives −0.113° and \(\lambda=0.3\) gives −0.223°. A stronger loss gives a proportionally larger gain, which is what a real effect looks like and what noise does not do.</li>
+</ul>
+
+<p>The price is realism: MUSIQ falls by 0.16, more than three times the seed gap of 0.045, and with \(\lambda=0.1\) it falls by 0.07. Landmark error did not improve; its mean rose but the interval includes zero, and the very wide interval says a few faces dominate that mean (the seed-1 pair shows +0.30, also not significant). LPIPS improves by a statistically clear but visually meaningless amount.</p>
+
+<p>I should also be honest about the training curve. The 3D loss on the training batches went only from about 0.19 to 0.18 over 10k steps, which is within the noise of batch-2 estimates. The evidence that the term does something is on the held-out test set, in the replication and the dose response, not in the loss curve.</p>
+
+<figure><img src="figures/loss3d_faces.jpg" alt="Clean face, damaged input, baseline fine-tune and 3D-loss model output for the three test faces with the largest identity gain" loading="lazy"><figcaption><b>Fig. ?.</b> The three FFHQ test faces where the 3D loss helped identity most: clean original, damaged input, baseline fine-tune, 3D-loss model. These are the best cases, chosen on purpose to show what the change looks like; on a typical face the two outputs are hard to tell apart.</figcaption></figure>
+
+<h3 id="loss3d-tradeoff">6.4 A dial between faithfulness and realism</h3>
+
+<p>Two fine-tunes with different losses give two points. I wanted the whole curve between them, and beyond. Both models are LoRA adapters on the same frozen UNet: each layer's weight change is a low-rank product \(\Delta W = BA\) with rank \(r=16\). Naively averaging the \(A\) and \(B\) matrices of two runs does <em>not</em> average their weight changes, because the product is bilinear. But stacking them does it exactly:</p>
+\[
+(1-\alpha)\,B_0A_0 + \alpha\,B_1A_1 \;=\; \big[(1-\alpha)B_0,\;\alpha B_1\big]\begin{bmatrix}A_0\\ A_1\end{bmatrix},
+\]
+<p>which is itself a LoRA of rank \(2r\). With \(\alpha=0\) it is the baseline, with \(\alpha=1\) the 3D-loss model, and \(\alpha>1\) extrapolates past it. (The small prompt-projection network is interpolated linearly, which is only approximately linear in its effect.) As a sanity check, the rebuilt \(\alpha=0\) and \(\alpha=1\) models reproduce the original outputs to a mean LPIPS of 0.001.</p>
+
+<p>Going from \(\alpha=0\) to \(\alpha=2\) with seed 0, Deg falls smoothly from 31.62° to 31.31°, MUSIQ falls from 74.27 to 73.95, and LPIPS stays flat (0.2408 to 0.2402); seed 1 traces the same path. Extrapolating has diminishing returns (−0.23° for the first unit of \(\alpha\), −0.08° for the second) while realism keeps falling at the same rate. This is the perception–distortion trade-off of Blau and Michaeli <a class="cite" href="#ref-pd">[ref]</a> in miniature: moving closer to the true face (less distortion) costs some "looks like a natural photo" (perception). The 3D loss does not escape the trade-off; it moves the model along it, and the interpolation turns that into a dial a user could set.</p>
+
+<figure><img src="figures/loss3d_tradeoff.png" alt="Identity angle against MUSIQ for the baseline, the two 3D-loss strengths and the LoRA interpolation from alpha 0 to 2" loading="lazy"><figcaption><b>Fig. ?.</b> Identity (Deg, lower is better) against realism (MUSIQ, higher is better) on 500 FFHQ test faces. Points: baseline fine-tune, \(\lambda=0.1\), \(\lambda=0.3\), and the exact LoRA interpolation \(\alpha\in[0,2]\) for both seeds. The marker shows the gap between two baseline seeds.</figcaption></figure>
+
+<h3 id="loss3d-severity">6.5 When it helps less</h3>
+
+<p>I also ran both models on five extra damage levels, from mild (2× downscaling, light blur, JPEG quality 90) to severe (16× downscaling, strong blur and noise, JPEG quality 30). The identity gain is largest on mild damage, −0.25° at level 1, and shrinks to −0.15° and −0.16° at levels 4 and 5, although it stays significant everywhere. On CelebA faces with my own heavy damage, where every model is about 55° from the true identity, the gain over the baseline is only 0.03°. That pattern fits the mechanism: the loss can only teach the model to keep a shape that is still visible in the input. When the damage has destroyed the jaw line and the eye spacing, there is nothing left to keep, and the model has to guess.</p>
+
+<figure><img src="figures/severity.png" alt="Identity gain of the 3D-loss model over the baseline at each damage level with 95% confidence intervals" loading="lazy"><figcaption><b>Fig. ?.</b> Deg change of the 3D-loss model relative to the baseline fine-tune at the training damage and damage levels 1 (mild) to 5 (severe), 500 FFHQ test faces each, with 95% paired-bootstrap intervals. Negative is better.</figcaption></figure>
+
+<div class="callout"><b>Why it works:</b> the 3D coefficients respond to changes of face shape that pixel and perceptual losses spread thin, so the term adds a signal the other losses lack. <b>When it would not:</b> when the input no longer contains the shape (heavy damage, the CelebA set), and whenever realism matters more than identity, since every gain here came with a small MUSIQ cost.</div>
+</section>
